@@ -221,7 +221,10 @@ afterEach(async () => {
 
 const NODE_CREDENTIAL = `lwya_${'n'.repeat(43)}`;
 
-function manager(builds = new Semaphore(2)) {
+function manager(
+  builds = new Semaphore(2),
+  overrides: Partial<ConstructorParameters<typeof CheckManager>[0]> = {},
+) {
   const checks = new CheckManager({
     logger,
     send: (message) => {
@@ -234,6 +237,7 @@ function manager(builds = new Semaphore(2)) {
     run: fake.run,
     env: { PATH: process.env.PATH ?? '' },
     secrets: () => [NODE_CREDENTIAL, null],
+    ...overrides,
   });
   managers.push(checks);
   return checks;
@@ -738,6 +742,11 @@ describe('CheckManager', () => {
     await cleanedUp(b);
   });
 
+  it('builds every manager of this file through manager(), so afterEach drains it', async () => {
+    const source = await readFile(new URL(import.meta.url), 'utf8');
+    expect(source.match(/new CheckManager\(/g)).toHaveLength(1);
+  });
+
   it('is idle only when the cleanup of its runs is over', async () => {
     const down = gate();
     fake.on['compose down'] = down.handler;
@@ -916,15 +925,7 @@ describe('CheckManager', () => {
       call.options.onStderrLine?.(LEASE_ERROR);
       return { code: 1 };
     };
-    const checks = new CheckManager({
-      logger,
-      send: (message) => messages.push(message),
-      workspace: new Workspace(root),
-      builds: new Semaphore(2),
-      imageRetryDelaysMs: [60_000],
-      run: fake.run,
-      env: { PATH: process.env.PATH ?? '' },
-    });
+    const checks = manager(new Semaphore(2), { imageRetryDelaysMs: [60_000] });
     const run = payload();
     checks.run('req-1', run);
     await waitFor(() =>
@@ -1376,14 +1377,7 @@ describe('CheckManager', () => {
       http_proxy: 'http://user:proxy-secret@proxy:3128',
       NO_PROXY: 'localhost',
     };
-    const checks = new CheckManager({
-      logger,
-      send: (message) => messages.push(message),
-      workspace: new Workspace(root),
-      builds: new Semaphore(1),
-      run: fake.run,
-      env,
-    });
+    const checks = manager(new Semaphore(1), { env });
     checks.run('req-1', payload());
     await waitFor(() => results().length === 1);
     expect(resultOf('req-1')).toMatchObject({ reason: 'exit', exitCode: 0 });

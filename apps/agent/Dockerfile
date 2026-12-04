@@ -43,6 +43,11 @@ LABEL org.opencontainers.image.title="Launchway agent" \
 RUN rm -rf /usr/local/lib/node_modules /opt/yarn-v* \
     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
     /usr/local/bin/yarn /usr/local/bin/yarnpkg
+# Fixes for known faults of high severity that the base image of the day does not carry yet:
+# libssl3 and libcrypto3 3.5.10 (CVE-2026-124709, CVE-2026-107494) and busybox, busybox-binsh and
+# ssl_client 1.37.0-r32 (CVE-2026-140044). Remove this step when the node alpine base image
+# ships them.
+RUN apk upgrade --no-cache libssl3 libcrypto3 busybox busybox-binsh ssl_client
 RUN apk add --no-cache git ca-certificates
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose

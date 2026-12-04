@@ -1373,6 +1373,11 @@ export class CheckManager {
     }
   }
 
+  /** Resolves once every run and sweep started so far has ended, its clean-up included. */
+  idle(): Promise<void> {
+    return this.#work.idle();
+  }
+
   /** Interrupts every run at once, then gives their cleanups, side by side, up to `graceMs`. */
   async shutdown(graceMs: number): Promise<void> {
     this.#shuttingDown = true;
@@ -1380,7 +1385,7 @@ export class CheckManager {
     for (const job of [...this.#jobs.values()]) this.#stop(job, 'shutdown');
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([
-      this.#work.idle(),
+      this.idle(),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, graceMs);
       }),

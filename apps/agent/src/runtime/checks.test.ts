@@ -206,19 +206,23 @@ function held() {
 let root: string;
 let messages: AgentToServerMessage[];
 let fake: Fake;
+let managers: CheckManager[];
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'launchway-checks-'));
   messages = [];
+  managers = [];
   fake = fakeDocker();
 });
 afterEach(async () => {
+  // A run reports its result before it cleans up: the folder goes only when no run touches it.
+  await Promise.all(managers.map((checks) => checks.idle()));
   await rm(root, { recursive: true, force: true });
 });
 
 const NODE_CREDENTIAL = `lwya_${'n'.repeat(43)}`;
 
 function manager(builds = new Semaphore(2)) {
-  return new CheckManager({
+  const checks = new CheckManager({
     logger,
     send: (message) => {
       messages.push(message);
@@ -231,6 +235,8 @@ function manager(builds = new Semaphore(2)) {
     env: { PATH: process.env.PATH ?? '' },
     secrets: () => [NODE_CREDENTIAL, null],
   });
+  managers.push(checks);
+  return checks;
 }
 
 const APP = { id: generateId('app'), slug: 'trail' };
@@ -730,6 +736,22 @@ describe('CheckManager', () => {
     await waitFor(() => results().length === 2);
     await cleanedUp(a);
     await cleanedUp(b);
+  });
+
+  it('is idle only when the cleanup of its runs is over', async () => {
+    const down = gate();
+    fake.on['compose down'] = down.handler;
+    const checks = manager();
+    const run = payload();
+    const dir = join(root, 'checks', run.app.id, run.runId);
+    checks.run('req-1', run);
+    await waitFor(() => down.entered() === 1);
+    expect(resultOf('req-1')).toMatchObject({ reason: 'exit', exitCode: 0 });
+    await expect(stat(dir)).resolves.toBeDefined();
+    const idle = checks.idle();
+    down.release();
+    await idle;
+    await expect(stat(dir)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   const LEASE_ERROR =

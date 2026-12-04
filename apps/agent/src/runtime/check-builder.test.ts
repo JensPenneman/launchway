@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   type BuilderContext,
   CHECK_BUILD_CACHE_MB,
+  CHECK_BUILDER_DOCKERFILE,
   CHECK_BUILDER_IMAGE,
   CHECK_BUILDER_NETWORK,
   CHECK_BUILDER_SETTINGS,
@@ -15,6 +16,7 @@ import {
   cacheMountPruneArgs,
   checkBuilderContainer,
   checkBuilderCreateArgs,
+  checkBuilderImageOf,
   checkBuilderName,
   checkBuilderPruneArgs,
   ensureCheckBuilder,
@@ -156,13 +158,26 @@ describe('check builder options', () => {
     );
   });
 
-  it('pins the same image as the Dockerfile Dependabot updates', async () => {
-    const dockerfile = await readFile(
-      new URL('../../check-builder.Dockerfile', import.meta.url),
-      'utf8',
+  it('takes its image from the Dockerfile Dependabot updates, and the package ships that file', async () => {
+    const dockerfile = await readFile(CHECK_BUILDER_DOCKERFILE, 'utf8');
+    const bumped = dockerfile.replace(
+      /^FROM .*$/m,
+      `FROM moby/buildkit:v9.9.9@sha256:${'ab'.repeat(32)}`,
     );
-    const from = dockerfile.split('\n').filter((line) => /^FROM\s/i.test(line));
-    expect(from).toEqual([`FROM ${CHECK_BUILDER_IMAGE}`]);
+    expect(CHECK_BUILDER_IMAGE).toBe(dockerfile.match(/^FROM (\S+)$/m)?.[1]);
+    expect(checkBuilderImageOf(bumped)).toBe(`moby/buildkit:v9.9.9@sha256:${'ab'.repeat(32)}`);
+    const manifest = JSON.parse(
+      await readFile(new URL('../../package.json', import.meta.url), 'utf8'),
+    );
+    expect(manifest.files).toContain('check-builder.Dockerfile');
+  });
+
+  it('refuses a Dockerfile without exactly one pinned BuildKit FROM line', () => {
+    const pinned = `moby/buildkit:v1.2.3@sha256:${'0'.repeat(64)}`;
+    expect(() => checkBuilderImageOf('# nothing\n')).toThrow('one FROM line');
+    expect(() => checkBuilderImageOf(`FROM ${pinned}\nFROM ${pinned}\n`)).toThrow('one FROM line');
+    expect(() => checkBuilderImageOf('FROM moby/buildkit:v1.2.3\n')).toThrow('one FROM line');
+    expect(checkBuilderImageOf(`# c\nFROM ${pinned}\n`)).toBe(pinned);
   });
 
   it('prunes the cache mounts, then the cache to its bound', () => {

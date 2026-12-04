@@ -212,9 +212,9 @@ shape the design:
 - `# syntax=` may only name Docker's Dockerfile frontend
   (`[frontend."gateway.v0"] allowedRepositories =
   ["docker.io/docker/dockerfile"]`); other frontend images are refused before
-  they are pulled. The BuildKit image is pinned by digest, in the agent
-  (`CHECK_BUILDER_IMAGE`) and in `apps/agent/check-builder.Dockerfile`, which
-  Dependabot updates; a test keeps both equal. As with every
+  they are pulled. The BuildKit image is pinned by digest, in
+  `apps/agent/check-builder.Dockerfile`, which Dependabot updates and the
+  agent reads (`CHECK_BUILDER_IMAGE`). As with every
   `docker-container` builder, BuildKit runs privileged in that container and
   buildx allows it the `network.host` entitlement; build steps stay in
   BuildKit's sandbox, checks never request the entitlement (the policy

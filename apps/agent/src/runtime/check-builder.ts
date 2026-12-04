@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CheckLimits } from '@launchway/contracts';
@@ -8,12 +9,30 @@ import { Tail } from './lines.js';
 import { writeFileReplacing } from './workspace.js';
 
 /**
- * BuildKit of the check builder, pinned: buildx's default for `docker-container` builders
- * (`moby/buildkit:buildx-stable-1`) when it was chosen. `apps/agent/check-builder.Dockerfile`
- * carries the same reference for Dependabot; a test keeps both equal.
+ * The BuildKit image of the check builder: the one `FROM` line of a Dockerfile (Dependabot updates
+ * that line and nothing else; the line carries the tag and the digest).
  */
-export const CHECK_BUILDER_IMAGE =
-  'moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb';
+export function checkBuilderImageOf(dockerfile: string): string {
+  const from = dockerfile.split('\n').filter((line) => /^FROM\s/i.test(line));
+  const image = from.length === 1 ? from[0]?.split(/\s+/)[1] : undefined;
+  if (!image || !/^moby\/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/.test(image)) {
+    throw new Error(
+      'check-builder.Dockerfile needs one FROM line: moby/buildkit:<tag>@sha256:<digest>',
+    );
+  }
+  return image;
+}
+
+/** `apps/agent/check-builder.Dockerfile`, next to `src` and `dist` (the agent package ships it). */
+export const CHECK_BUILDER_DOCKERFILE = new URL('../../check-builder.Dockerfile', import.meta.url);
+
+/**
+ * BuildKit of the check builder, pinned by tag and digest in `check-builder.Dockerfile` only: this
+ * is read from it, so that a bump of that file by Dependabot is the whole change.
+ */
+export const CHECK_BUILDER_IMAGE = checkBuilderImageOf(
+  readFileSync(CHECK_BUILDER_DOCKERFILE, 'utf8'),
+);
 /**
  * Bridge network of the check builder. Build steps cannot reach the addresses of containers on
  * other networks (the default bridge included), but they can reach ports the node publishes,

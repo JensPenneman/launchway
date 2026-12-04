@@ -206,19 +206,26 @@ function held() {
 let root: string;
 let messages: AgentToServerMessage[];
 let fake: Fake;
+let managers: CheckManager[];
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'launchway-checks-'));
   messages = [];
+  managers = [];
   fake = fakeDocker();
 });
 afterEach(async () => {
+  // A run reports its result before it cleans up: the folder goes only when no run touches it.
+  await Promise.all(managers.map((checks) => checks.idle()));
   await rm(root, { recursive: true, force: true });
 });
 
 const NODE_CREDENTIAL = `lwya_${'n'.repeat(43)}`;
 
-function manager(builds = new Semaphore(2)) {
-  return new CheckManager({
+function manager(
+  builds = new Semaphore(2),
+  overrides: Partial<ConstructorParameters<typeof CheckManager>[0]> = {},
+) {
+  const checks = new CheckManager({
     logger,
     send: (message) => {
       messages.push(message);
@@ -230,7 +237,10 @@ function manager(builds = new Semaphore(2)) {
     run: fake.run,
     env: { PATH: process.env.PATH ?? '' },
     secrets: () => [NODE_CREDENTIAL, null],
+    ...overrides,
   });
+  managers.push(checks);
+  return checks;
 }
 
 const APP = { id: generateId('app'), slug: 'trail' };
@@ -732,6 +742,27 @@ describe('CheckManager', () => {
     await cleanedUp(b);
   });
 
+  it('builds every manager of this file through manager(), so afterEach drains it', async () => {
+    const source = await readFile(new URL(import.meta.url), 'utf8');
+    expect(source.match(/new CheckManager\(/g)).toHaveLength(1);
+  });
+
+  it('is idle only when the cleanup of its runs is over', async () => {
+    const down = gate();
+    fake.on['compose down'] = down.handler;
+    const checks = manager();
+    const run = payload();
+    const dir = join(root, 'checks', run.app.id, run.runId);
+    checks.run('req-1', run);
+    await waitFor(() => down.entered() === 1);
+    expect(resultOf('req-1')).toMatchObject({ reason: 'exit', exitCode: 0 });
+    await expect(stat(dir)).resolves.toBeDefined();
+    const idle = checks.idle();
+    down.release();
+    await idle;
+    await expect(stat(dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   const LEASE_ERROR =
     'Error response from daemon: unable to lease content: lease does not exist: not found';
 
@@ -894,15 +925,7 @@ describe('CheckManager', () => {
       call.options.onStderrLine?.(LEASE_ERROR);
       return { code: 1 };
     };
-    const checks = new CheckManager({
-      logger,
-      send: (message) => messages.push(message),
-      workspace: new Workspace(root),
-      builds: new Semaphore(2),
-      imageRetryDelaysMs: [60_000],
-      run: fake.run,
-      env: { PATH: process.env.PATH ?? '' },
-    });
+    const checks = manager(new Semaphore(2), { imageRetryDelaysMs: [60_000] });
     const run = payload();
     checks.run('req-1', run);
     await waitFor(() =>
@@ -1354,14 +1377,7 @@ describe('CheckManager', () => {
       http_proxy: 'http://user:proxy-secret@proxy:3128',
       NO_PROXY: 'localhost',
     };
-    const checks = new CheckManager({
-      logger,
-      send: (message) => messages.push(message),
-      workspace: new Workspace(root),
-      builds: new Semaphore(1),
-      run: fake.run,
-      env,
-    });
+    const checks = manager(new Semaphore(1), { env });
     checks.run('req-1', payload());
     await waitFor(() => results().length === 1);
     expect(resultOf('req-1')).toMatchObject({ reason: 'exit', exitCode: 0 });

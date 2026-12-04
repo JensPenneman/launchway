@@ -97,7 +97,7 @@ describe('Workspace', () => {
     await expect(workspace.resolveComposeFiles(dir, ['-f'])).rejects.toThrow(PolicyError);
   });
 
-  it('lays out check run directories and removes them with their app directory', async () => {
+  it('lays out check run directories and removes only the directory of the run', async () => {
     const dir = await workspace.prepareCheckRunDir('app_1', 'chk_1');
     expect(dir).toBe(join(root, 'checks', 'app_1', 'chk_1'));
     expect((await stat(dir)).mode & 0o777).toBe(0o700);
@@ -107,7 +107,8 @@ describe('Workspace', () => {
     await workspace.removeCheckRunDir('app_1', 'chk_1');
     expect(await readdir(join(root, 'checks', 'app_1'))).toEqual(['chk_2']);
     await workspace.removeCheckRunDir('app_1', 'chk_2');
-    await expect(stat(join(root, 'checks', 'app_1'))).rejects.toThrow();
+    // The app's directory stays: removing it would race with the next run of the app.
+    expect(await readdir(join(root, 'checks', 'app_1'))).toEqual([]);
     await workspace.prepareCheckRunDir('app_2', 'chk_3');
     await workspace.removeChecks();
     await expect(stat(workspace.checksDir())).rejects.toThrow();

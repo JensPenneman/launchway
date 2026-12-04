@@ -6,7 +6,6 @@ import {
   readdir,
   realpath,
   rm,
-  rmdir,
   stat,
   unlink,
   writeFile,
@@ -135,7 +134,7 @@ export class Workspace {
     await rm(this.appDir(appId), { recursive: true, force: true });
   }
 
-  /** Every check run's directory; nothing in it outlives its run. */
+  /** The app directories of the check runs, each holding its runs' directories. */
   checksDir(): string {
     return join(this.root, 'checks');
   }
@@ -162,10 +161,13 @@ export class Workspace {
     return dir;
   }
 
-  /** Deletes a run's directory, and the app's directory once it is empty. */
+  /**
+   * Deletes a run's own directory, nothing else. The app's directory stays (empty): removing it
+   * would race with the next run of the app, whose recursive mkdir creates it and then the run's
+   * directory inside. The start-up sweep removes them with `checksDir()`.
+   */
   async removeCheckRunDir(appId: string, runId: string): Promise<void> {
     await rm(this.checkRunDir(appId, runId), { recursive: true, force: true });
-    await rmdir(join(this.checksDir(), appId)).catch(() => undefined);
   }
 
   async removeChecks(): Promise<void> {

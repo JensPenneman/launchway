@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.2](https://github.com/JensPenneman/launchway/compare/v0.9.1...v0.9.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **agent:** keep the app's check directory when a run is cleaned up ([fe98c61](https://github.com/JensPenneman/launchway/commit/fe98c617248969980cea5b9d88d006737825fcb7))
+* **deps:** upgrade the system packages that carry known high faults ([97025f7](https://github.com/JensPenneman/launchway/commit/97025f75fd88d1380669c39ef85300c4790c07d9))
+
 ## [0.9.1](https://github.com/JensPenneman/launchway/compare/v0.9.0...v0.9.1) (2026-11-17)
 
 

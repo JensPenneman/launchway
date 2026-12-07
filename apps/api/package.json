@@ -22,11 +22,11 @@
   },
   "dependencies": {
     "@hono/node-server": "2.1.11",
-    "@hono/zod-openapi": "1.6.3",
+    "@hono/zod-openapi": "1.6.4",
     "@launchway/contracts": "workspace:*",
     "@octokit/auth-app": "8.3.1",
     "@octokit/rest": "22.0.1",
-    "@scalar/hono-api-reference": "0.12.28",
+    "@scalar/hono-api-reference": "0.12.30",
     "@simplewebauthn/server": "14.1.0",
     "argon2": "0.45.2",
     "drizzle-orm": "0.45.4",

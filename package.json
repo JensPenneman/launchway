@@ -33,7 +33,7 @@
     "openapi:generate": "turbo run openapi:generate"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
+    "@biomejs/biome": "2.6.10",
     "@commitlint/cli": "21.3.0",
     "@commitlint/config-conventional": "21.3.0",
     "knip": "6.50.0",

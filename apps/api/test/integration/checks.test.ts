@@ -1143,6 +1143,9 @@ describe('checks against PostgreSQL', () => {
     });
     const sent = () =>
       gateway.checkRuns.filter((r) => r.nodeId === node).map((r) => r.payload.runId);
+    // Creating runs also nudges the dispatcher without waiting: a run it claimed is running
+    // before its send reached the agent, so wait for the sends themselves.
+    const sentCount = (total: number) => until(() => sent().length === total);
     const reset = async () => {
       await db
         .update(checkRuns)
@@ -1169,6 +1172,7 @@ describe('checks against PostgreSQL', () => {
     expect(await patch.json()).toMatchObject({ checkConcurrency: 2 });
     await createRuns(app.id, { ref: 'main' });
     await dispatcher.dispatchNode(node);
+    await sentCount(2);
     expect(await runningCount()).toBe(2);
     await reset();
 
@@ -1177,6 +1181,7 @@ describe('checks against PostgreSQL', () => {
       await api.request(`/api/v1/nodes/${node}`, json('PATCH', { checkConcurrency: 1 }));
       await createRuns(app.id, { ref: 'main' });
       await dispatcher.dispatchNode(node);
+      await sentCount(3);
       expect(await runningCount()).toBe(1);
       await reset();
 
@@ -1188,9 +1193,10 @@ describe('checks against PostgreSQL', () => {
       expect(await cleared.json()).toMatchObject({ checkConcurrency: null });
       await createRuns(app.id, { ref: 'main' });
       await dispatcher.dispatchNode(node);
+      await sentCount(6);
       expect(await runningCount()).toBe(3);
     });
-    expect(sent().length).toBeGreaterThanOrEqual(6);
+    expect(sent()).toHaveLength(6);
 
     for (const checkConcurrency of [0, 17, 1.5, '2']) {
       const bad = await api.request(`/api/v1/nodes/${node}`, json('PATCH', { checkConcurrency }));

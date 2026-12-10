@@ -82,6 +82,23 @@ function due(now: Date): SQL {
   return or(isNull(deployments.nextAttemptAt), lte(deployments.nextAttemptAt, now)) as SQL;
 }
 
+/**
+ * How long a deployment may be deferred for transient trouble before it fails with the last
+ * reason: the time a queued deployment waits for an offline node (`tick`), plus the image-retry
+ * budget for a deployment that already waited for its image. Measured from `createdAt`, as the
+ * dispatcher keeps no count of deferrals.
+ */
+export function deferralLimitMs(retryCount: number): number {
+  return QUEUED_DEPLOYMENT_TIMEOUT_MS + (retryCount > 0 ? IMAGE_RETRY_BUDGET_MS : 0);
+}
+
+export function deferralExpired(
+  deployment: Pick<DeploymentRow, 'createdAt' | 'retryCount'>,
+  now: Date,
+): boolean {
+  return now.getTime() - deployment.createdAt.getTime() > deferralLimitMs(deployment.retryCount);
+}
+
 type AppRow = typeof apps.$inferSelect;
 
 export interface Dispatcher {
@@ -289,6 +306,12 @@ export function createDispatcher(deps: Deps): Dispatcher {
       const transient =
         error instanceof AgentUnavailableError ||
         (error instanceof GitProviderError && error.kind === 'upstream');
+      if (transient && deferralExpired(deployment, now)) {
+        const reason = error instanceof Error ? error.message : 'unknown error';
+        logger.warn({ ...context, reason }, 'deployment dispatch gave up after deferrals');
+        await fail(deployment, `Dispatch failed after waiting too long: ${reason}`);
+        return 'failed';
+      }
       if (transient) {
         await release(deployment.id);
         logger.warn({ ...context, reason: error.message }, 'deployment dispatch deferred');

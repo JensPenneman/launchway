@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  deferralExpired,
+  deferralLimitMs,
   IMAGE_RETRY_BUDGET_MS,
   IMAGE_RETRY_LIMIT,
   imageRetryDelayMs,
@@ -63,5 +65,22 @@ describe('failureMessage', () => {
     expect(failureMessage({ trigger: 'auto', retryCount: 7 }, 'image-not-found', error)).toBe(
       `Gave up after 7 retries over 60 minutes: the image still does not exist in the registry.\n${error}`,
     );
+  });
+});
+
+describe('deferral bound', () => {
+  const created = new Date('2026-12-10T10:00:00.000Z');
+  const at = (minutes: number) => new Date(created.getTime() + minutes * MINUTE);
+
+  it('lets a fresh deployment wait as long as an offline node is tolerated', () => {
+    expect(deferralLimitMs(0)).toBe(10 * MINUTE);
+    expect(deferralExpired({ createdAt: created, retryCount: 0 }, at(10))).toBe(false);
+    expect(deferralExpired({ createdAt: created, retryCount: 0 }, at(11))).toBe(true);
+  });
+
+  it('adds the image-retry budget for a deployment that already waited for its image', () => {
+    expect(deferralLimitMs(3)).toBe(10 * MINUTE + IMAGE_RETRY_BUDGET_MS);
+    expect(deferralExpired({ createdAt: created, retryCount: 3 }, at(30))).toBe(false);
+    expect(deferralExpired({ createdAt: created, retryCount: 3 }, at(71))).toBe(true);
   });
 });

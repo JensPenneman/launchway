@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeGitHub, sha, testPrivateKey } from '../../test/support/fake-github.js';
 import {
   basicAuthorization,
+  classifyGitHubError,
   convertAppManifest,
   createInstallationProvider,
   createPatProvider,
@@ -169,6 +170,28 @@ describe('GitProvider (GitHub)', () => {
         { repositories: ['trail'], permissions: { contents: 'read' } },
         { repositories: ['trail'], permissions: { contents: 'read' } },
       ]);
+    });
+
+    it('fails the clone token at once, as forbidden, when the installation does not cover the repository', async () => {
+      const provider = createInstallationProvider(
+        { appId, privateKey: testPrivateKey() },
+        installationId,
+      );
+      const fake = github.apps.get(appId);
+      if (fake) fake.installationPermissions = { metadata: 'read' };
+      await expect(provider.cloneCredentials('octo', 'trail')).rejects.toMatchObject({
+        kind: 'forbidden',
+        status: 422,
+        message: expect.stringContaining('does not cover this repository'),
+      });
+    });
+
+    it('keeps real upstream trouble transient', () => {
+      expect(classifyGitHubError({ status: 502 })).toMatchObject({ kind: 'upstream', status: 502 });
+      expect(classifyGitHubError(new Error('socket hang up'))).toMatchObject({
+        kind: 'upstream',
+        status: null,
+      });
     });
 
     const READ_SET = {

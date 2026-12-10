@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   deferralExpired,
-  deferralLimitMs,
   IMAGE_RETRY_BUDGET_MS,
   IMAGE_RETRY_LIMIT,
   imageRetryDelayMs,
@@ -69,18 +68,16 @@ describe('failureMessage', () => {
 });
 
 describe('deferral bound', () => {
-  const created = new Date('2026-12-10T10:00:00.000Z');
-  const at = (minutes: number) => new Date(created.getTime() + minutes * MINUTE);
+  const first = new Date('2026-12-10T10:00:00.000Z');
+  const at = (minutes: number) => new Date(first.getTime() + minutes * MINUTE);
 
-  it('lets a fresh deployment wait as long as an offline node is tolerated', () => {
-    expect(deferralLimitMs(0)).toBe(10 * MINUTE);
-    expect(deferralExpired({ createdAt: created, retryCount: 0 }, at(10))).toBe(false);
-    expect(deferralExpired({ createdAt: created, retryCount: 0 }, at(11))).toBe(true);
+  it('does not expire before the first deferral for trouble', () => {
+    expect(deferralExpired(undefined, at(1000))).toBe(false);
   });
 
-  it('adds the image-retry budget for a deployment that already waited for its image', () => {
-    expect(deferralLimitMs(3)).toBe(10 * MINUTE + IMAGE_RETRY_BUDGET_MS);
-    expect(deferralExpired({ createdAt: created, retryCount: 3 }, at(30))).toBe(false);
-    expect(deferralExpired({ createdAt: created, retryCount: 3 }, at(71))).toBe(true);
+  it('expires only after more than the queued-deployment timeout from the first deferral', () => {
+    expect(deferralExpired(first, at(0))).toBe(false);
+    expect(deferralExpired(first, at(10))).toBe(false);
+    expect(deferralExpired(first, new Date(at(10).getTime() + 1))).toBe(true);
   });
 });

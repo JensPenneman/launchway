@@ -576,7 +576,7 @@ async function installationToken(
 }
 
 export const CLONE_NOT_COVERED_MESSAGE =
-  "The GitHub connection's installation does not cover this repository; add the repository to the installation's access.";
+  "The GitHub connection's installation does not cover this repository or lacks read access to its contents; check the installation's repository access and permissions.";
 
 /**
  * A fresh, uncached installation token limited to one repository and `contents: read`. It is sent

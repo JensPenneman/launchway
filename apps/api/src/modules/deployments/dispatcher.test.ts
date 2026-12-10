@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  deferralExpired,
   IMAGE_RETRY_BUDGET_MS,
   IMAGE_RETRY_LIMIT,
   imageRetryDelayMs,
@@ -63,5 +64,20 @@ describe('failureMessage', () => {
     expect(failureMessage({ trigger: 'auto', retryCount: 7 }, 'image-not-found', error)).toBe(
       `Gave up after 7 retries over 60 minutes: the image still does not exist in the registry.\n${error}`,
     );
+  });
+});
+
+describe('deferral bound', () => {
+  const first = new Date('2026-12-10T10:00:00.000Z');
+  const at = (minutes: number) => new Date(first.getTime() + minutes * MINUTE);
+
+  it('does not expire before the first deferral for trouble', () => {
+    expect(deferralExpired(undefined, at(1000))).toBe(false);
+  });
+
+  it('expires only after more than the queued-deployment timeout from the first deferral', () => {
+    expect(deferralExpired(first, at(0))).toBe(false);
+    expect(deferralExpired(first, at(10))).toBe(false);
+    expect(deferralExpired(first, new Date(at(10).getTime() + 1))).toBe(true);
   });
 });

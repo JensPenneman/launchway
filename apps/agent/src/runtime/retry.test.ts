@@ -132,6 +132,7 @@ describe('withRetries budget', () => {
 describe('isTransientImageError', () => {
   it.each([
     'Error response from daemon: unable to lease content: lease does not exist: not found',
+    'Error response from daemon: failed to lease content: NotFound: lease "abc123": not found',
     'dial tcp 1.2.3.4:443: i/o timeout',
     'net/http: TLS handshake timeout',
     'read tcp: connection reset by peer',
@@ -146,6 +147,7 @@ describe('isTransientImageError', () => {
     'The command returned a non-zero code: 1',
     'pull access denied for acme/app, repository does not exist',
     'manifest unknown',
+    'Error response from daemon: failed to create network: Error response from daemon: not found',
     'failed to solve: process "/bin/sh -c npm ci" did not complete successfully: exit code: 1',
   ])('does not retry %s', (line) => {
     expect(isTransientImageError([line])).toBe(false);

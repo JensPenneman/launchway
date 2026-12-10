@@ -9,6 +9,7 @@ export const IMAGE_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
 const TRANSIENT_IMAGE_ERROR = new RegExp(
   [
     'unable to lease content',
+    'failed to lease content',
     'lease does not exist',
     'i/o timeout',
     'TLS handshake timeout',

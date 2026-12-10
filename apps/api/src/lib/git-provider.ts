@@ -575,6 +575,9 @@ async function installationToken(
   }
 }
 
+export const CLONE_NOT_COVERED_MESSAGE =
+  "The GitHub connection's installation does not cover this repository or lacks read access to its contents; check the installation's repository access and permissions.";
+
 /**
  * A fresh, uncached installation token limited to one repository and `contents: read`. It is sent
  * to the node that clones, so a compromised node never gets the installation-wide token.
@@ -595,7 +598,13 @@ async function cloneInstallationToken(
     });
     return result.token;
   } catch (error) {
-    throw classify(error);
+    const classified = classify(error);
+    // GitHub answers 422 when the installation does not cover the repository: asking again
+    // never helps, so it is not the transient `upstream` kind.
+    if (classified.status === 422) {
+      throw new GitProviderError('forbidden', CLONE_NOT_COVERED_MESSAGE, 422);
+    }
+    throw classified;
   }
 }
 

@@ -82,6 +82,18 @@ function due(now: Date): SQL {
   return or(isNull(deployments.nextAttemptAt), lte(deployments.nextAttemptAt, now)) as SQL;
 }
 
+/**
+ * True once a deployment has been deferred for transient trouble for longer than a queued
+ * deployment waits for an offline node, counted from its first deferral for trouble (not from its
+ * creation: one that waited its turn for honest reasons still gets its retries).
+ */
+export function deferralExpired(firstDeferredAt: Date | undefined, now: Date): boolean {
+  return (
+    firstDeferredAt !== undefined &&
+    now.getTime() - firstDeferredAt.getTime() > QUEUED_DEPLOYMENT_TIMEOUT_MS
+  );
+}
+
 type AppRow = typeof apps.$inferSelect;
 
 export interface Dispatcher {
@@ -181,6 +193,9 @@ export function createDispatcher(deps: Deps): Dispatcher {
       return { app, deployment: claimed, abandoned };
     });
   }
+
+  /** First deferral for trouble per deployment; in memory, so a restart starts the bound anew. */
+  const deferredSince = new Map<DeploymentId, Date>();
 
   async function release(id: DeploymentId): Promise<void> {
     await deps.db
@@ -289,7 +304,16 @@ export function createDispatcher(deps: Deps): Dispatcher {
       const transient =
         error instanceof AgentUnavailableError ||
         (error instanceof GitProviderError && error.kind === 'upstream');
+      if (!transient) deferredSince.delete(deployment.id);
+      if (transient && deferralExpired(deferredSince.get(deployment.id), now)) {
+        deferredSince.delete(deployment.id);
+        const reason = error instanceof Error ? error.message : 'unknown error';
+        logger.warn({ ...context, reason }, 'deployment dispatch gave up after deferrals');
+        await fail(deployment, `Dispatch failed after waiting too long: ${reason}`);
+        return 'failed';
+      }
       if (transient) {
+        if (!deferredSince.has(deployment.id)) deferredSince.set(deployment.id, now);
         await release(deployment.id);
         logger.warn({ ...context, reason: error.message }, 'deployment dispatch deferred');
         return 'deferred';
@@ -299,6 +323,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
       await fail(deployment, `Dispatch failed: ${reason}`);
       return 'failed';
     }
+    deferredSince.delete(deployment.id);
     logger.info(context, 'deployment dispatched');
     deps.events.publish({
       topic: 'deployments',
@@ -327,6 +352,11 @@ export function createDispatcher(deps: Deps): Dispatcher {
       // Only deployments whose node has been offline for the whole timeout: one that waits
       // behind a long build on an online node is not stale.
       const cutoff = new Date(now.getTime() - QUEUED_DEPLOYMENT_TIMEOUT_MS);
+      // Entries of deployments that ended some other way (cancelled, superseded) are dropped.
+      for (const [id, since] of deferredSince) {
+        if (now.getTime() - since.getTime() > 2 * QUEUED_DEPLOYMENT_TIMEOUT_MS)
+          deferredSince.delete(id);
+      }
       const stale = await deps.db
         .select({ deployment: deployments })
         .from(deployments)

@@ -31,7 +31,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@asteasolutions/zod-to-openapi": "9.1.0",
+    "@asteasolutions/zod-to-openapi": "9.3.0",
     "typeid-js": "1.2.0",
     "zod": "catalog:"
   },

@@ -85,7 +85,8 @@ of the same environment that are still waiting for their image.*
 newer deployment reaching `running` marks the previous one of the same
 environment `superseded` (production and every preview are separate
 environments). A rollback is
-simply a new deployment of an older ref (images are cached, so it is fast).
+simply a new deployment of an older ref (the build cache makes it fast, not
+the kept images; see [Disk use](operations.md#disk-use)).
 
 ## 3. System architecture
 
@@ -182,11 +183,17 @@ Automatic deployments retry while their image does not exist yet
    [ADR 0011](adr/0011-domain-activation-and-edge-rules.md).)*
 4. `docker compose -p launchway-<slug> --project-directory <dir> -f … build --pull`
    then `pull`, then `up -d --wait --remove-orphans`. Every line of output is
-   streamed as a log line.
+   streamed as a log line. Right after the build the agent records the images
+   it produced for this deployment; before the build it removes recorded
+   images outside the kept number ([Disk use](operations.md#disk-use)).
 5. Report the result: per service the container ID, state, health and
    published ports. The control plane marks the deployment `running`,
    supersedes the previous one, regenerates the edge config, and prunes old
    checkout directories (keeps the last two).
+6. After a successful deployment the agent removes the recorded images of
+   older deployments outside the kept number
+   ([ADR 0024](adr/0024-remove-only-recorded-images.md)). It sends no result,
+   and nothing it does changes the deployment's outcome.
 
 Rollback = redeploy an older ref. Stop/remove an app = `compose down`
 (`--volumes` only on explicit "delete data").

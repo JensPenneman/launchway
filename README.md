@@ -67,8 +67,9 @@ reachable through a REST API; the web UI is only a client of that API.
   PID namespace, no capabilities outside a small allow-list. An admin can
   trust an app (`trustedMounts`) to bind-mount paths below roots the admin
   allowed on its node (`allowedBindRoots`).
-- **Rollback** by redeploying an older release; images cached on the node
-  make it fast.
+- **Rollback** by redeploying an older release; the engine's build cache makes
+  it fast. Each node removes the images of its old deployments that it
+  recorded itself ([disk use](docs/operations.md#disk-use)).
 - **Live logs.** Deployment output and container logs stream to the UI and
   the API as Server-Sent Events; a change feed keeps every open page current.
 - **Edge with automatic TLS.** Caddy on the edge node, configured by the API

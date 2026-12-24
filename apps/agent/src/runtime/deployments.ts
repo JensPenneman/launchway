@@ -449,8 +449,6 @@ class DeploymentRun {
     const retention = this.#readRetention();
     try {
       if (retention) await this.#cleanBefore(retention);
-      // A Stop during the cleanup ends the run as cancelled, before its folder is prepared.
-      if (this.#signal.aborted) throw new Error('aborted');
       dir = await workspace.prepareDeploymentDir(app.id, deploymentId);
       await this.#checkout(dir);
       const services = await this.#composeUp(dir);

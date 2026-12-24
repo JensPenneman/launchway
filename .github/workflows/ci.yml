@@ -136,6 +136,52 @@ jobs:
             fi
           fi
 
+      - name: Print the image id forms (temporary)
+        run: |
+          set +e
+          h() { printf '\n===== %s =====\n' "$*"; }
+          d="$(mktemp -d)"; cd "$d" || exit 0
+          mkdir web
+          printf 'FROM alpine:3.22\nRUN echo built > /built\nCMD ["sleep","3600"]\n' > web/Dockerfile
+          printf 'services:\n  web:\n    build: ./web\n' > compose.yaml
+          A="app_diag$RANDOM$RANDOM"; D="dep_diag$RANDOM$RANDOM"; P="lwdiag$RANDOM"
+          printf 'services:\n  web:\n    labels:\n      launchway.app: %s\n      launchway.deployment: %s\n      launchway.service: web\n    build:\n      labels:\n        launchway.app: %s\n        launchway.deployment: %s\n        launchway.service: web\n' "$A" "$D" "$A" "$D" > compose.launchway.build.yaml
+          h "f. engine"
+          docker version --format 'server {{.Server.Version}}'
+          docker info --format 'driver {{.Driver}} store {{json .DriverStatus}}'
+          docker compose -p "$P" -f compose.yaml -f compose.launchway.build.yaml build 2>&1 | tail -3
+          NAME="$P-web"
+          h "a. recording listing (recordArgs)"
+          docker image ls --no-trunc --quiet --filter "label=launchway.app=$A" --filter "label=launchway.deployment=$D" | tee a.txt
+          h "a2. same with --all"
+          docker image ls --all --no-trunc --quiet --filter "label=launchway.app=$A" --filter "label=launchway.deployment=$D" | tee a2.txt
+          h "b. removal listing (ls --all --quiet --no-trunc), lines that are in a or a2 or inspect of the name"
+          docker image ls --all --quiet --no-trunc > b.txt
+          wc -l < b.txt
+          NID="$(docker image inspect --format '{{.Id}}' "$NAME")"
+          echo "inspect Id of the name: $NID"
+          for id in $(cat a.txt a2.txt | sort -u) "$NID"; do printf '%s in b: ' "$id"; grep -cx "$id" b.txt; done
+          h "c. inspect by name and by each id"
+          for ref in "$NAME" $(cat a.txt a2.txt b.txt | sort -u | head -40); do
+            printf '%s -> ' "$ref"
+            docker image inspect --format 'Id={{.Id}} tags={{json .RepoTags}} digests={{json .RepoDigests}} labels={{index .Config.Labels "launchway.app"}}' "$ref" 2>&1 | head -1
+          done
+          h "d. inspect of the recorded id (exit status)"
+          for id in $(cat a.txt | sort -u); do docker image inspect "$id" > /dev/null 2>&1; echo "$id exit $?"; done
+          h "e. rm --no-prune of the recorded id, no force"
+          for id in $(cat a.txt | sort -u); do docker image rm --no-prune -- "$id" 2>&1; echo "rm $id exit $?"; done
+          h "e. after: recording listing"
+          docker image ls --no-trunc --quiet --filter "label=launchway.app=$A"
+          h "e. after: removal listing, lines in a or a2 or NID"
+          docker image ls --all --quiet --no-trunc > b2.txt
+          for id in $(cat a.txt a2.txt | sort -u) "$NID"; do printf '%s in b2: ' "$id"; grep -cx "$id" b2.txt; done
+          h "e. after: inspect by name"
+          docker image inspect --format '{{.Id}}' "$NAME" 2>&1 | head -1
+          h "cleanup (own image only)"
+          for id in $(cat a.txt a2.txt | sort -u) "$NID"; do docker image rm --force --no-prune -- "$id" 2>&1 | tail -1; done
+          docker image rm --force --no-prune "$NAME" 2>&1 | tail -1
+          exit 0
+
       - name: Image cleanup tests
         env:
           LAUNCHWAY_IMAGE_CLEANUP_IT: "1"

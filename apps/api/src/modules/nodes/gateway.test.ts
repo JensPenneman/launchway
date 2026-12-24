@@ -415,6 +415,25 @@ describe('agent gateway over a real WebSocket', () => {
     );
   });
 
+  it('gives Stop and Remove 420 s to answer', async () => {
+    await setup();
+    const { node, agent } = await joined();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const stop = gateway.stopApp(node.id, app);
+      agent.send('app.status', { appId: app.id, services: [] }, (await agent.next('stop')).id);
+      await stop;
+      expect(timers.mock.calls.filter(([, ms]) => ms === 420_000)).toHaveLength(1);
+
+      const removed = gateway.removeApp(node.id, app, false);
+      agent.send('app.status', { appId: app.id, services: [] }, (await agent.next('remove')).id);
+      await removed;
+      expect(timers.mock.calls.filter(([, ms]) => ms === 420_000)).toHaveLength(2);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
   it('remove sends removeImages only when asked', async () => {
     await setup();
     const { node, agent } = await joined();

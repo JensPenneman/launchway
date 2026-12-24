@@ -20,20 +20,25 @@ the removal must never be forced.
 
 ## Decision
 
-1. **The node records what it builds.** Right after each build, the agent of the
-   node lists the images carrying this app's label and this deployment's id (the
-   build override stamps both) and keeps their ids, and the names the build gave
-   them, in `apps/<app id>/images.json`. Recording runs whatever the deploy
-   message holds, also after a Stop that follows a finished build.
+1. **The node records what it builds.** Right after each build, the agent of
+   the node lists the images carrying this app's label and this deployment's id
+   (the build override stamps both) and records those that carry a name the
+   build gives, with those names, in `apps/<app id>/images.json`. The names
+   come from the resolved Compose configuration: `image` or the default name,
+   and `build.tags`. Recording runs whatever the deploy message holds, also
+   after a Stop that follows a finished build.
 2. **Removal only of recorded ids.** The planner plans ids from that record,
    never by label, name or pattern. Each id is removed with `docker image rm
-   --no-prune`, one per call, never forced, never pruning untagged parents. Each
-   phase looks at an id again before it removes it. An id counts as gone only
-   when the engine answered and an inspect of that very id did not return it,
-   never from a listing alone or from an error message. An id is removed only
-   while every name it carries is one its own build gave it. A refused removal
-   is looked at again: in use when a container of any state has that id as its
-   own image, otherwise it stays with a warning.
+   --no-prune`, one per call, never forced, never pruning untagged parents.
+   Each phase looks at an id again before it removes it. An id counts as gone
+   only when the engine answered and an inspect of that very id did not return
+   it, never from a listing alone or from an error message. An id is removed
+   only while every name it carries, by tag or by digest, is one its own build
+   gave it, which is checked again right before its removal, and only when no
+   container runs from it or mounts it. When the containers cannot be read,
+   nothing is removed. A refused removal is looked at again: in use when a
+   container of any state has that id as its own image, otherwise it stays with
+   a warning.
 3. **The kept number spares the newest deployments.** Each deploy message of a
    production deployment carries the kept number and the newest successful
    production deployments of the app on that node. Their ids and the current
@@ -45,8 +50,8 @@ the removal must never be forced.
    successful deployment, behind its own error handling, and it sends no
    result. It is bounded in count and time, and Stop, Remove and shutdown end
    it.
-5. **Unknown input removes nothing.** A missing or unreadable retention part
-   removes nothing and leaves a line in the deployment's log.
+5. **Unknown input removes nothing.** A missing retention part removes nothing.
+   An unreadable one removes nothing and leaves a line in the deployment's log.
 
 ## Alternatives rejected
 
@@ -74,7 +79,8 @@ the removal must never be forced.
 - A user who can deploy an app of their own could, in the short window between
   a deployment's creation and its build, build an image carrying another app's
   id and that app's pending deployment id. That image is recorded in the other
-  app's record and removed later, unless a container uses it.
+  app's record only when it also carries a name that deployment's build gives,
+  and is removed later, unless a container uses it.
 - A rollback is fast because of the build cache, not because of older images.
 - An image refused as still tagged stays, and a warning is written at each
   phase while its deployment is outside the kept number.
@@ -82,3 +88,6 @@ the removal must never be forced.
 - The rules hold on both image stores. On the classic store Launchway removes
   older builds itself; on the containerd store the engine may have removed them
   already, and Launchway records them as gone.
+- A container that mounts an image through a name its build did not give, and
+  that has since moved to another image, is not recognised: the engine reports
+  only the name.

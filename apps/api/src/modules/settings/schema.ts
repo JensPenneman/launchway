@@ -61,7 +61,7 @@ export const settings = pgTable(
     checkMaxQueuedPerNode: integer('check_max_queued_per_node')
       .notNull()
       .default(DEFAULT_CHECK_MAX_QUEUED_PER_NODE),
-    /** Successful production deployments per app whose images a node keeps (ImageKeepPerApp). */
+    /** How many of an app's newest successful production deployments the image cleanup spares on a node (ImageKeepPerApp). */
     imageKeepPerApp: integer('image_keep_per_app').notNull().default(DEFAULT_IMAGE_KEEP_PER_APP),
     /** ntfy topic URL and its access token (AES-256-GCM, write-only) for notifications. */
     notifyUrl: text('notify_url'),

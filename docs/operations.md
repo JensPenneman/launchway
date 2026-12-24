@@ -978,20 +978,21 @@ of older deployments, so the images of an app take bounded room on each node. A
 rollback rebuilds from source, and the engine's build cache makes that fast;
 older images are not what a rollback needs. It removes only images that its own
 agent recorded right after a build, for the app that built them, and only while
-every name they carry is one their build gave them ([ADR
+every name they carry, by tag or by digest, is one their build gave them ([ADR
 0024](adr/0024-remove-only-recorded-images.md)). Images that were pulled,
 committed or built by hand are never removed, and neither are images in use. The
-one exception is a hand-built image that carries an app's id and the id of its
-pending deployment: the agent records it like a build's own image, and it is
-removed later like the others, unless a container uses it.
+one exception is a hand-built image that carries an app's id, the id of its
+pending deployment and a name that this deployment's build gives: the agent
+takes it for the build's own image.
 
 **What is spared.** The setting `imageKeepPerApp` (**Settings → Platform**,
 default 2, from 1 to 10) is the kept number: how many of an app's newest
 successful production deployments the cleanup spares on a node. Launchway never
 removes their images. It keeps no stock of older images: the engine may remove
 an older build by itself (see *Image stores*). Previews are not counted. Before
-a build, the cleanup spares one more deployment, so the new build has room on a
-full disk.
+a build, the cleanup spares that number of earlier deployments, because the new
+one has yet to succeed; removing the older images first makes room for the new
+build.
 
 **Image stores.** On the classic image store an older build stays on disk as an
 unnamed image until Launchway removes it. On the containerd image store the
@@ -1026,21 +1027,25 @@ deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); spared: the newest 2
 deployments`. The line before a build leaves out the recorded part, because
 nothing is recorded yet. The words mean:
 
-- *in use*: a container, in any state, has this image as its own image. It stays
-  and is checked again next time.
+- *in use*: a container, in any state, runs from this image or mounts it (a
+  mount of type `image`, by the image's id or by a name its build gave it). It
+  stays and is checked again next time.
 - *gone*: the engine no longer has the image: it was removed outside Launchway,
   or the engine removed it when a newer build took its name. Launchway decides
   this only when the engine answered and an inspect of that very image did not
   return it. It leaves the record quietly.
-- *still tagged*: the image carries a name its own build did not give it, or
-  names in more than one repository (for example extra build tags). Launchway
-  leaves it in place and writes a warning line; once the other names are gone, a
-  later cleanup removes it.
+- *still tagged*: the image carries a name its own build did not give it, by tag
+  or by digest, or names in more than one repository (for example extra build
+  tags). Launchway leaves it in place and writes a warning line; once the other
+  names are gone, a later cleanup removes it.
 - *unknown*: Launchway could not confirm the image's state. It stays, and a
-  warning line is written.
+  warning line is written. This also covers images Launchway leaves because it
+  could not read the containers.
 
 Each removal step writes at most one warning line in addition to the agent's
-logger output.
+logger output. Recording can write one as well: an image that carries the
+deployment's labels but none of the names its build gives, such as one committed
+from its container, is not recorded and stays.
 
 **Before this version.** Nothing that exists before the upgrade is removed: the
 record starts empty. Images from earlier deployments stay until you remove them

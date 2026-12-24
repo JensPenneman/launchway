@@ -100,6 +100,11 @@ export class Workspace {
     return dir;
   }
 
+  /** The record of the images the app's builds produced; it lives beside the checkouts. */
+  imageRecordPath(appId: string): string {
+    return join(this.appDir(appId), 'images.json');
+  }
+
   async prepareDeploymentDir(appId: string, deploymentId: string): Promise<string> {
     const dir = this.deploymentDir(appId, deploymentId);
     await rm(dir, { recursive: true, force: true });

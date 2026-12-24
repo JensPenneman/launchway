@@ -147,6 +147,16 @@ describe('Workspace', () => {
     await expect(stat(workspace.appDir('app_1'))).rejects.toThrow();
   });
 
+  it('prune leaves the record file in place', async () => {
+    for (const id of ['dep_01a', 'dep_01b', 'dep_01c']) {
+      await mkdir(workspace.deploymentDir('app_1', id), { recursive: true });
+    }
+    await writeFile(workspace.imageRecordPath('app_1'), '{"version":1,"entries":[]}');
+    expect(workspace.imageRecordPath('app_1')).toBe(join(workspace.appDir('app_1'), 'images.json'));
+    expect(await workspace.prune('app_1', 1)).toEqual(['dep_01a', 'dep_01b']);
+    expect((await readdir(workspace.appDir('app_1'))).sort()).toEqual(['dep_01c', 'images.json']);
+  });
+
   it('replaces files instead of writing through symlinks, with the given mode', async () => {
     const target = join(root, 'target');
     await writeFile(target, 'original');

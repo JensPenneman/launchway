@@ -994,6 +994,68 @@ describe('DeploymentManager images', () => {
     ]);
   });
 
+  it('stop during the build still records its images', async () => {
+    const fake = fakeDocker();
+    fake.on.build = blockUntilAborted;
+    fake.on.image = () => ({ stdout: listing(imageId('a')) });
+    const deployments = manager(fake);
+    const job = payload();
+    deployments.deploy('req-1', job);
+    await waitFor(() => fake.calls.some((c) => c.args.includes('build')));
+    deployments.cancel(job.deploymentId);
+    await waitFor(() => results().length === 1);
+    await deployments.cancelApp(job.app.id);
+    expect(results()[0]?.payload.outcome).toBe('cancelled');
+    expect(await recordOf(job.app.id)).toEqual([
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')] },
+    ]);
+  });
+
+  /** A daemon whose removal replaces the record by a folder, so the record's write must fail. */
+  async function writeFailingRemoval() {
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    const base = fake.on.image;
+    const path = new Workspace(root).imageRecordPath(app.id);
+    fake.on.image = async (call) => {
+      const answer = (await base?.(call)) ?? {};
+      if (call.args[1] === 'rm') {
+        await rm(path, { force: true });
+        await mkdir(join(path, 'blocked'), { recursive: true });
+      }
+      return answer;
+    };
+    return { fake, app, old };
+  }
+
+  it('a failing record write in the before phase leaves the deployment succeeded', async () => {
+    const { fake, app } = await writeFailingRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
+    await waitFor(() => results().length === 1);
+    await deployments.cancelApp(app.id);
+    expect(imageCalls(fake, 'rm')).toHaveLength(1);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(
+      logLines().filter((line) => line.startsWith('image cleanup warning: the cleanup before')),
+    ).toHaveLength(1);
+  });
+
+  it('a failing record write in the after phase sends no second result', async () => {
+    const { fake, app, old } = await writeFailingRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    await waitFor(() => results().length === 1);
+    await deployments.cancelApp(app.id);
+    expect(imageCalls(fake, 'rm')).toHaveLength(1);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(
+      logLines().filter((line) => line.startsWith('image cleanup warning: the cleanup after')),
+    ).toHaveLength(1);
+  });
+
   it('a queued second deployment of the app starts after the after phase', async () => {
     const { fake, app, old, release } = await heldRemoval();
     const deployments = manager(fake);

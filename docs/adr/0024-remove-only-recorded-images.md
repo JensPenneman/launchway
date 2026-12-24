@@ -9,8 +9,9 @@ Accepted
 ## Context
 
 Every deployment builds images on its node, and until now nothing removed
-them, so the disk of a node fills with old builds. The images are also the
-way back: a rollback rebuilds from them. Removal is risky for three reasons.
+them, so the disk of a node fills with old builds. A rollback rebuilds an
+older deployment, and the build cache makes that fast; kept images are not what
+a rollback needs. Removal is risky for three reasons.
 A label or a name does not say who built an image: any build can carry a
 label, and a pulled or committed image can share a name with an app. A
 container may use an image at any moment, also one Launchway does not run. The

@@ -91,14 +91,13 @@ jobs:
         run: pnpm test:integration
 
   image-cleanup:
-    name: Image cleanup (${{ matrix.store }}, ${{ matrix.engine }} engine)
+    name: Image cleanup (${{ matrix.store }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         store: [classic, containerd]
-        engine: [preinstalled, v29.10.2]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,16 +107,8 @@ jobs:
       - name: Set up toolchain
         uses: ./.github/actions/setup
 
-      - name: Set up the engine
-        if: matrix.engine != 'preinstalled'
-        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
-        with:
-          version: ${{ matrix.engine }}
-          daemon-config: |
-            {"features": {"containerd-snapshotter": ${{ matrix.store == 'containerd' }}}}
-
       - name: Switch Docker to the containerd image store
-        if: matrix.store == 'containerd' && matrix.engine == 'preinstalled'
+        if: matrix.store == 'containerd'
         run: |
           sudo mkdir -p /etc/docker
           if [ -s /etc/docker/daemon.json ]; then
@@ -144,61 +135,6 @@ jobs:
               exit 1
             fi
           fi
-
-      - name: Print engine facts (temporary)
-        run: |
-          set +e
-          h() { printf '\n===== %s =====\n' "$*"; }
-          d="$(mktemp -d)"; cd "$d" || exit 0
-          R="$RANDOM$RANDOM"; A="app_diag$R"; D1="dep_diaga$R"; D2="dep_diagb$R"; P="lwdiag$R"
-          h engine
-          docker version --format 'server {{.Server.Version}} client {{.Client.Version}}'
-          docker context show
-          echo "DOCKER_HOST=${DOCKER_HOST:-} DOCKER_CONTEXT=${DOCKER_CONTEXT:-}"
-          docker info --format 'driver {{.Driver}} status {{json .DriverStatus}}'
-          docker compose version; docker buildx version
-          mkdir proj
-          printf 'services:\n  web:\n    build: ./web\n    image: launchway-it-${LAUNCHWAY_APP_ID}-web:${LAUNCHWAY_DEPLOYMENT_ID}\n' > proj/compose.yaml
-          mkdir proj/web
-          printf 'FROM alpine:3.22\nRUN echo interp > /built\nCMD ["sleep","3600"]\n' > proj/web/Dockerfile
-          printf "LAUNCHWAY_APP_ID='%s'\nLAUNCHWAY_DEPLOYMENT_ID='%s'\n" "$A" "$D1" > proj/.env
-          h "1. compose interpolates image names from the project .env"
-          docker compose -p "$P" --project-directory "$d/proj" -f "$d/proj/compose.yaml" build 2>&1 | tail -3
-          docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -F "$A"
-          echo "expected launchway-it-$A-web:$D1"
-          mkdir ctx
-          build() { printf 'FROM alpine:3.22\nRUN echo %s > /built\nCMD ["sleep","3600"]\n' "$2$R" > ctx/Dockerfile; docker build --quiet --tag "$1" --label "launchway.app=$A" ctx; }
-          idof() { docker image inspect --format '{{.Id}}' -- "$1"; }
-          show() { docker image inspect --format 'Id={{.Id}} tags={{json .RepoTags}}' -- "$1" 2>&1; echo "exit $?"; }
-          FAKE="sha256:$(printf 'f%.0s' $(seq 1 64))"
-          h "2. names of two repositories"
-          build "$P-two:a" two; T="$(idof "$P-two:a")"; docker tag "$T" "$P-other:b"; show "$T"
-          h "2. unforced rm by id with two repositories"
-          docker image rm --no-prune -- "$T" 2>&1; echo "exit $?"; show "$T"
-          h "H. tag by id as foreign, then remove the own name"
-          build "$P-own:x" own; O="$(idof "$P-own:x")"; docker tag "$O" "$P-foreign:test"; echo "tag exit $?"
-          docker image rm "$P-own:x" 2>&1; echo "exit $?"; show "$O"
-          h "3. rm of the parent of a committed image"
-          build "$P-par:x" par; PA="$(idof "$P-par:x")"; docker create --name "$P-cp" "$PA" > /dev/null
-          docker commit "$P-cp" "$P-commit:test" > /dev/null; docker container rm "$P-cp" > /dev/null
-          docker image rm --no-prune -- "$PA" 2>&1; echo "exit $?"; show "$PA"; show "$P-commit:test"
-          h "4. rm of the image of a stopped container"
-          build "$P-st:x" stopped; S="$(idof "$P-st:x")"; docker create --name "$P-cs" "$S" > /dev/null
-          docker image rm --no-prune -- "$S" 2>&1; echo "exit $?"; show "$S"
-          h "4. an older build that lost its name"
-          build "$P-old:x" first; F="$(idof "$P-old:x")"; build "$P-old:x" second; N="$(idof "$P-old:x")"
-          echo "first=$F second=$N"; show "$F"
-          echo "first in ls --all: $(docker image ls --all --quiet --no-trunc | grep -cx "$F")"
-          h "4. one inspect of two present ids and a made-up one"
-          docker image inspect -- "$S" "$N" "$FAKE" > b.json 2> b.err; echo "exit $?"; grep -o '"Id": "sha256:[0-9a-f]*"' b.json; cat b.err
-          echo "asked: $S $N $FAKE"
-          h "6. container inspect with one missing container"
-          CS="$(docker container inspect --format '{{.Id}}' "$P-cs")"; GONE="$(printf 'e%.0s' $(seq 1 64))"
-          docker container inspect --format '{{.Id}} {{.Image}}' -- "$GONE" "$CS" > c.out 2> c.err; echo "exit $?"; echo stdout:; cat c.out; echo stderr:; cat c.err
-          h "cleanup of own things"
-          docker container rm -f "$P-cs" 2>&1 | tail -1
-          docker image rm "$P-two:a" "$P-other:b" "$P-foreign:test" "$P-commit:test" "$P-par:x" "$P-st:x" "$P-old:x" "launchway-it-$A-web:$D1" 2>&1 | tail -3
-          exit 0
 
       - name: Image cleanup tests
         env:

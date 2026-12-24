@@ -7,6 +7,7 @@ import {
   type DeploymentProgressPayload,
   type DeploymentResultPayload,
   type DeployPayload,
+  DeployRetention,
   type LogLine,
   type LogStream,
 } from '@launchway/contracts';
@@ -25,6 +26,18 @@ import { ComposeFileError, preflightComposeFiles } from './compose-preflight.js'
 import { childEnv, type Runner, type RunResult, runProcess } from './exec.js';
 import { classifyFailure, type FailedStep } from './failure-reason.js';
 import { checkoutPlan, fetchCommitPlan, type GitConfig, gitEnv } from './git.js';
+import {
+  DEPLOY_PHASE,
+  errorText,
+  planRemovals,
+  readRecord,
+  recordBuilt,
+  removeRecorded,
+  summaryLine,
+  warningLine,
+  writeRecord,
+} from './image-cleanup.js';
+import { buildNames } from './image-names.js';
 import { Batcher, MAX_LINE_LENGTH, Tail } from './lines.js';
 import type { Send } from './outbox.js';
 import { IMAGE_RETRY_DELAYS_MS, isTransientImageError, withRetries } from './retry.js';
@@ -180,6 +193,8 @@ export class DeploymentManager {
   readonly #run: Runner;
   readonly #jobs = new Map<DeploymentId, Job>();
   readonly #tails = new Map<string, Promise<void>>();
+  /** Stop handle of the image cleanup, per agent app id, for the lifetime of a run. */
+  readonly #cleanups = new Map<string, AbortController>();
   readonly #builds: Semaphore;
   readonly #pulls: Semaphore;
   #shuttingDown = false;
@@ -258,6 +273,7 @@ export class DeploymentManager {
 
   /** Cancels everything queued or running for an app and waits until its queue is idle. */
   async cancelApp(appId: string): Promise<void> {
+    this.#cleanups.get(appId)?.abort();
     for (const job of [...this.#jobs.values()]) {
       if (job.payload.app.id === appId) this.cancel(job.payload.deploymentId);
     }
@@ -272,6 +288,7 @@ export class DeploymentManager {
   /** Lets running deployments finish within `graceMs`, then fails them; queued ones fail now. */
   async shutdown(graceMs: number): Promise<void> {
     this.#shuttingDown = true;
+    for (const cleanup of this.#cleanups.values()) cleanup.abort();
     for (const job of [...this.#jobs.values()]) {
       if (job.state === 'queued') this.cancel(job.payload.deploymentId, 'shutdown');
     }
@@ -306,11 +323,27 @@ export class DeploymentManager {
   async #execute(job: Job): Promise<void> {
     if (job.cancelled) return;
     job.state = 'running';
+    // The cleanup stops with the job, never the other way round.
+    const cleanup = new AbortController();
+    const stopCleanup = () => cleanup.abort();
+    job.controller.signal.addEventListener('abort', stopCleanup, { once: true });
+    this.#cleanups.set(job.payload.app.id, cleanup);
     try {
-      await new DeploymentRun(job, this.#options, this.#run, this.#builds, this.#pulls).run();
+      await new DeploymentRun(
+        job,
+        this.#options,
+        this.#run,
+        this.#builds,
+        this.#pulls,
+        cleanup.signal,
+      ).run();
     } catch (error) {
       this.#log.error({ err: error, deploymentId: job.payload.deploymentId }, 'deployment crashed');
     } finally {
+      job.controller.signal.removeEventListener('abort', stopCleanup);
+      if (this.#cleanups.get(job.payload.app.id) === cleanup) {
+        this.#cleanups.delete(job.payload.app.id);
+      }
       this.#forget(job);
     }
   }
@@ -363,6 +396,8 @@ class DeploymentRun {
   readonly #run: Runner;
   readonly #builds: Semaphore;
   readonly #pulls: Semaphore;
+  /** Aborts when the app is stopped or removed, or the agent shuts down; the job's signal feeds it. */
+  readonly #cleanupSignal: AbortSignal;
   readonly #log: Logger;
   readonly #secrets: string[];
   readonly #tail = new Tail<string>(15);
@@ -374,8 +409,10 @@ class DeploymentRun {
     run: Runner,
     builds: Semaphore,
     pulls: Semaphore,
+    cleanupSignal: AbortSignal,
   ) {
     this.#job = job;
+    this.#cleanupSignal = cleanupSignal;
     this.#payload = job.payload;
     this.#options = options;
     this.#run = run;
@@ -404,7 +441,10 @@ class DeploymentRun {
     const workspace = this.#options.workspace;
     this.#log.info('deployment started');
     let dir: string | undefined;
+    let succeeded = false;
+    const retention = this.#readRetention();
     try {
+      if (retention) await this.#cleanImages(retention.keepDeploymentIds, 'before the build');
       dir = await workspace.prepareDeploymentDir(app.id, deploymentId);
       await this.#checkout(dir);
       const services = await this.#composeUp(dir);
@@ -413,10 +453,18 @@ class DeploymentRun {
         type: 'deployment.result',
         payload: { deploymentId, outcome: 'succeeded', services },
       });
+      succeeded = true;
       this.#log.info({ services: services.length }, 'deployment succeeded');
     } catch (error) {
       this.#fail(error);
     } finally {
+      if (succeeded && retention)
+        await this.#cleanImages(
+          [...retention.keepDeploymentIds]
+            .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
+            .slice(0, retention.keep - 1),
+          'after the deployment',
+        );
       this.#batcher.flush();
       try {
         const pruned = await workspace.prune(app.id, this.#options.keepCheckouts ?? 2, [
@@ -427,6 +475,65 @@ class DeploymentRun {
         this.#log.warn({ err: error }, 'failed to prune old checkouts');
       }
     }
+  }
+
+  /** The retention part of the message; absent or unreadable means nothing is removed. */
+  #readRetention(): DeployRetention | undefined {
+    const part = this.#payload.retention;
+    if (part === undefined) return undefined;
+    const parsed = DeployRetention.safeParse(part);
+    if (parsed.success) return parsed.data;
+    const issue = parsed.error.issues[0];
+    const reason = issue ? `${issue.path.join('.') || 'retention'}: ${issue.message}` : 'invalid';
+    this.#system(
+      `image cleanup skipped: the retention part of this message could not be read (${reason.slice(0, 200)})`,
+    );
+    this.#log.warn({ reason }, 'retention part of the deploy message could not be read');
+    return undefined;
+  }
+
+  /** Runs docker beside the deployment's commands: the run's runner with the base environment. */
+  readonly #imageRunner: Runner = (command, args, options) =>
+    this.#run(command, args, { env: this.#baseEnv(), ...options });
+
+  /**
+   * One cleanup phase: removes the recorded images outside the keep list and writes the info line
+   * (before the build only when there was work). It never fails the deployment and sends no result.
+   */
+  async #cleanImages(
+    keepIds: readonly string[],
+    when: 'before the build' | 'after the deployment',
+  ): Promise<void> {
+    const { deploymentId, app } = this.#payload;
+    try {
+      const path = this.#options.workspace.imageRecordPath(app.id);
+      const record = await readRecord(path);
+      const plan = planRemovals(record.entries, keepIds, deploymentId, DEPLOY_PHASE.cap);
+      if (plan.length === 0 && when === 'before the build') return;
+      const result = await removeRecorded(
+        { run: this.#imageRunner, appId: app.id, entries: record.entries },
+        plan,
+        { signal: this.#cleanupSignal, budgetMs: DEPLOY_PHASE.budgetMs },
+      );
+      if (plan.length > 0) await writeRecord(path, result.entries);
+      const recorded =
+        when === 'before the build'
+          ? undefined
+          : (record.entries.find((e) => e.deploymentId === deploymentId)?.imageIds.length ?? 0);
+      this.#system(summaryLine({ recorded, result, spared: keepIds.length + 1 }));
+      this.#warn([...(record.problem ? [record.problem] : []), ...result.warnings]);
+    } catch (error) {
+      this.#log.warn({ err: error }, `image cleanup ${when} failed`);
+      this.#warn([`the cleanup ${when} failed (${errorText(error)})`]);
+    }
+  }
+
+  /** At most one warning line per phase, plus the logger. */
+  #warn(warnings: readonly string[]): void {
+    const line = warningLine(warnings);
+    if (!line) return;
+    this.#log.warn({ warnings }, 'image cleanup');
+    this.#system(line);
   }
 
   #fail(error: unknown): void {
@@ -614,6 +721,7 @@ class DeploymentRun {
       for (const violation of policy.violations) this.#system(`policy: ${violation}`);
       throw new PolicyError(`Compose policy violation: ${policy.violations.join('; ')}`);
     }
+    const names = buildNames(config, project);
     for (const mount of policy.trustedMounts) this.#system(`trusted mount: ${mount}`);
     for (const port of policy.ports) {
       this.#system(
@@ -634,13 +742,25 @@ class DeploymentRun {
     );
     await this.#builds.use(async () => {
       this.#progress('building', 'Building images');
-      await this.#exec('docker', composeArgs(target, 'build', '--pull'), {
-        label: 'docker compose build',
-        step: 'build',
-        cwd,
-        env,
-        timeoutMs: TIMEOUTS.build,
-      });
+      try {
+        await this.#exec('docker', composeArgs(target, 'build', '--pull'), {
+          label: 'docker compose build',
+          step: 'build',
+          cwd,
+          env,
+          timeoutMs: TIMEOUTS.build,
+        });
+      } finally {
+        this.#warn(
+          await recordBuilt(
+            this.#imageRunner,
+            workspace.imageRecordPath(payload.app.id),
+            payload.app.id,
+            payload.deploymentId,
+            names,
+          ),
+        );
+      }
     }, this.#signal);
     // One pull at a time on the node, shared with checks and taken before a build slot; a pull
     // that fails like a daemon or registry hiccup is tried again within the pull time limit.

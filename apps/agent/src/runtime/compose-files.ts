@@ -37,6 +37,9 @@ export function synthesizeCompose(
  * joins, since an override `networks:` would otherwise replace the implicit `default`), and, off
  * the edge node, the routed port published on the node's LAN IP with an ephemeral host port.
  * `attach` entries (services without a route, e.g. a forward-auth gate) never publish a port.
+ * A service with a `build` section also gets the same labels on its built image, so the image
+ * carries the app, deployment and service it was built for; services that only name an image
+ * get no build key.
  */
 export function buildOverride(
   config: ComposeConfig,
@@ -46,13 +49,12 @@ export function buildOverride(
   const proxy = payload.network.proxyNetwork;
   const services: Record<string, Record<string, unknown>> = {};
   for (const name of Object.keys(config.services).sort()) {
-    services[name] = {
-      labels: {
-        [LAUNCHWAY_LABELS.app]: payload.app.id,
-        [LAUNCHWAY_LABELS.deployment]: payload.deploymentId,
-        [LAUNCHWAY_LABELS.service]: name,
-      },
+    const labels = {
+      [LAUNCHWAY_LABELS.app]: payload.app.id,
+      [LAUNCHWAY_LABELS.deployment]: payload.deploymentId,
+      [LAUNCHWAY_LABELS.service]: name,
     };
+    services[name] = config.services[name]?.build ? { labels, build: { labels } } : { labels };
   }
   const aliasesByService = new Map<string, Set<string>>();
   const portsByService = new Map<string, Set<number>>();

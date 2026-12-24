@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type AgentToServerMessage, type DeployPayload, generateId } from '@launchway/contracts';
 import { pino } from 'pino';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeploymentManager, Semaphore } from './deployments.js';
 import type { Runner, RunOptions, RunResult } from './exec.js';
+import { readRecord, writeRecord } from './image-cleanup.js';
 import { Workspace } from './workspace.js';
 
 const logger = pino({ level: 'silent' });
@@ -21,7 +22,7 @@ interface Call {
 interface FakeDocker {
   run: Runner;
   calls: Call[];
-  /** Overrides per compose subcommand (config, build, pull, up, ps). */
+  /** Overrides per compose subcommand (config, build, pull, up, ps) and for image, container. */
   on: Partial<Record<string, (call: Call) => Promise<Partial<RunResult>> | Partial<RunResult>>>;
   head: string;
   /** Content of the checkout's compose.yaml. */
@@ -59,6 +60,11 @@ function fakeDocker(): FakeDocker {
         if (args[0] === 'rev-parse') return ok(`${fake.head}\n`);
         return ok();
       }
+      // `image` and `container` calls first: the generic route below also catches `inspect`.
+      if (args[0] === 'image' || args[0] === 'container') {
+        const handler = fake.on[args[0]];
+        return handler ? { ...ok(), ...(await handler(call)) } : ok();
+      }
       const sub = ['config', 'build', 'pull', 'up', 'ps', 'inspect', 'create'].find((name) =>
         args.includes(name),
       );
@@ -87,17 +93,27 @@ const blockUntilAborted = (call: Call): Promise<Partial<RunResult>> =>
 
 let root: string;
 let messages: AgentToServerMessage[];
+let managers: DeploymentManager[];
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'launchway-deploy-'));
   messages = [];
+  managers = [];
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(root, { recursive: true, force: true });
 });
 
-function manager(fake: FakeDocker, maxConcurrentBuilds = 2) {
-  return new DeploymentManager({
-    logger,
+/**
+ * Resolves when the app's queue is idle: its deployment and the cleanup after it have ended.
+ * It aborts nothing, so the order of events in a case is the case's own.
+ */
+const settled = (appId: string) =>
+  Promise.all(managers.map((m) => m.exclusive(appId, async () => undefined)));
+
+function manager(fake: FakeDocker, maxConcurrentBuilds = 2, log = logger) {
+  const created = new DeploymentManager({
+    logger: log,
     send: (message) => messages.push(message),
     workspace: new Workspace(root),
     run: fake.run,
@@ -105,6 +121,8 @@ function manager(fake: FakeDocker, maxConcurrentBuilds = 2) {
     maxConcurrentBuilds,
     imageRetryDelaysMs: [0, 0, 0],
   });
+  managers.push(created);
+  return created;
 }
 
 function payload(overrides: Partial<DeployPayload> = {}): DeployPayload {
@@ -199,6 +217,7 @@ describe('DeploymentManager', () => {
       'config',
       'network inspect',
       'build',
+      'image ls',
       'pull',
       'up',
       'ps',
@@ -627,6 +646,672 @@ describe('DeploymentManager', () => {
         .map((job) => job.deploymentId)
         .sort(),
     );
+  });
+});
+
+const imageId = (char: string) => `sha256:${char.repeat(64)}`;
+const listing = (...ids: string[]) => `${ids.join('\n')}\n`;
+
+/** A pino logger that keeps the warnings it is given. */
+function warningLogger() {
+  const warnings: string[] = [];
+  const log = pino({ level: 'warn' }, { write: (line: string) => warnings.push(line) });
+  return { log, warnings };
+}
+
+/** The `image` handler of a daemon that holds `images` (id -> labels) and removes on request. */
+function imageDaemon(fake: FakeDocker, images: Map<string, Record<string, string>>) {
+  fake.on.image = (call) => {
+    const [, sub] = call.args;
+    if (sub === 'ls' && call.args.includes('--all')) return { stdout: listing(...images.keys()) };
+    if (sub === 'inspect') {
+      const ids = call.args.slice(call.args.indexOf('--') + 1);
+      return {
+        stdout: JSON.stringify(
+          ids
+            .filter((id) => images.has(id))
+            .map((id) => ({ Id: id, Config: { Labels: images.get(id) }, RepoTags: [] })),
+        ),
+      };
+    }
+    if (sub === 'rm') {
+      images.delete(call.args.at(-1) as string);
+      return {};
+    }
+    return {};
+  };
+}
+
+const imageCalls = (fake: FakeDocker, sub: string) =>
+  fake.calls.filter((c) => c.args[0] === 'image' && c.args[1] === sub);
+
+/** The name Compose gives the web build of `builtConfig`. */
+const WEB_NAME = 'launchway-trail-web:latest';
+const builtConfig = () =>
+  ok(defaultConfig({ web: { build: { context: '.' }, networks: { default: null } } }));
+
+/** A project whose web service is built, and an `image` handler that lists and names `ids`. */
+function builds(fake: FakeDocker, ids: string[], stdout = listing(...ids)) {
+  fake.on.config = builtConfig;
+  fake.on.image = (call) =>
+    call.args[1] === 'inspect'
+      ? {
+          stdout: JSON.stringify(
+            ids.map((id) => ({ Id: id, Config: { Labels: {} }, RepoTags: [WEB_NAME] })),
+          ),
+        }
+      : { stdout };
+}
+
+interface EngineImage {
+  labels: Record<string, string>;
+  tags: string[];
+}
+
+/** A daemon that keeps images across deployments: builds name them, `rm` removes them. */
+function statefulEngine(fake: FakeDocker) {
+  const images = new Map<string, EngineImage>();
+  fake.on.config = builtConfig;
+  fake.on.image = (call) => {
+    const [, sub] = call.args;
+    if (sub === 'ls') {
+      const wanted = call.args
+        .filter((arg) => arg.startsWith('label='))
+        .map((arg) => arg.slice('label='.length).split('='));
+      const matching = [...images].filter(([, image]) =>
+        wanted.every(([key, value]) => image.labels[key as string] === value),
+      );
+      return { stdout: listing(...matching.map(([id]) => id)) };
+    }
+    if (sub === 'inspect') {
+      const ids = call.args.slice(call.args.indexOf('--') + 1);
+      return {
+        stdout: JSON.stringify(
+          ids.flatMap((id) => {
+            const image = images.get(id);
+            return image
+              ? [{ Id: id, Config: { Labels: image.labels }, RepoTags: image.tags }]
+              : [];
+          }),
+        ),
+      };
+    }
+    if (sub === 'rm') images.delete(call.args.at(-1) as string);
+    return {};
+  };
+  const labelsOf = (appId: string, deploymentId: string) => ({
+    'launchway.app': appId,
+    'launchway.deployment': deploymentId,
+  });
+  /** What a build does: the build's name moves to `id`; a cached rebuild keeps the other names. */
+  const build = (job: DeployPayload, id: string) => {
+    fake.on.build = () => {
+      for (const image of images.values()) {
+        image.tags = image.tags.filter((tag) => tag !== WEB_NAME);
+      }
+      const tags = images.get(id)?.tags ?? [];
+      images.set(id, {
+        labels: labelsOf(job.app.id, job.deploymentId),
+        tags: [WEB_NAME, ...tags],
+      });
+      return {};
+    };
+  };
+  return { images, build, labelsOf };
+}
+
+describe('DeploymentManager images', () => {
+  const retention = (keepDeploymentIds: string[] = []) => ({ keep: 2, keepDeploymentIds });
+  const recordOf = async (appId: string) =>
+    (await readRecord(new Workspace(root).imageRecordPath(appId))).entries;
+
+  /** An older deployment's recorded image, as the record and the daemon hold it. */
+  async function seed(appId: string, deploymentId: string, id: string, fake: FakeDocker) {
+    const images = new Map([
+      [id, { 'launchway.app': appId, 'launchway.deployment': deploymentId }],
+    ]);
+    imageDaemon(fake, images);
+    await mkdir(join(root, 'apps', appId), { recursive: true });
+    await writeRecord(new Workspace(root).imageRecordPath(appId), [
+      { deploymentId, imageIds: [id], names: [] },
+    ]);
+    return images;
+  }
+
+  it('records after every build, without retention too', async () => {
+    const fake = fakeDocker();
+    builds(
+      fake,
+      [imageId('a'), imageId('b')],
+      listing(imageId('a'), imageId('a'), imageId('b'), 'junk'),
+    );
+    const job = payload();
+    manager(fake).deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(job.app.id);
+    const [call] = imageCalls(fake, 'ls');
+    expect(call?.args).toEqual([
+      'image',
+      'ls',
+      '--no-trunc',
+      '--quiet',
+      '--filter',
+      `label=launchway.app=${job.app.id}`,
+      '--filter',
+      `label=launchway.deployment=${job.deploymentId}`,
+    ]);
+    expect(call?.options.signal).toBeUndefined();
+    expect(fake.calls.indexOf(call as Call)).toBeGreaterThan(
+      fake.calls.findIndex((c) => c.args.includes('build')),
+    );
+    expect(await recordOf(job.app.id)).toEqual([
+      {
+        deploymentId: job.deploymentId,
+        imageIds: [imageId('a'), imageId('b')],
+        names: [WEB_NAME],
+      },
+    ]);
+    expect(results()[0]?.payload.outcome).toBe('succeeded');
+  });
+
+  it('records the images of a build that failed', async () => {
+    const fake = fakeDocker();
+    fake.on.build = () => ({ code: 1 });
+    builds(fake, [imageId('c')]);
+    const job = payload();
+    manager(fake).deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(job.app.id);
+    expect(results()[0]?.payload.outcome).toBe('failed');
+    expect(await recordOf(job.app.id)).toEqual([
+      { deploymentId: job.deploymentId, imageIds: [imageId('c')], names: [WEB_NAME] },
+    ]);
+  });
+
+  it('a runner that rejects while recording leaves the deployment succeeded', async () => {
+    const fake = fakeDocker();
+    fake.on.image = () => {
+      throw Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' });
+    };
+    const job = payload();
+    manager(fake).deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(job.app.id);
+    expect(results()[0]?.payload.outcome).toBe('succeeded');
+    expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
+    expect(await recordOf(job.app.id)).toEqual([]);
+  });
+
+  it('an unreadable retention part writes one system line and a logger warning and removes nothing', async () => {
+    const fake = fakeDocker();
+    const job = payload({ retention: { keep: 99, keepDeploymentIds: [] } });
+    const { log, warnings } = warningLogger();
+    manager(fake, 2, log).deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(job.app.id);
+    expect(results()[0]?.payload.outcome).toBe('succeeded');
+    expect(
+      logLines().filter((line) => line.startsWith('image cleanup skipped: the retention part')),
+    ).toHaveLength(1);
+    expect(warnings.filter((line) => line.includes('retention part'))).toHaveLength(1);
+    expect(imageCalls(fake, 'rm')).toEqual([]);
+    expect(imageCalls(fake, 'ls').every((c) => !c.args.includes('--all'))).toBe(true);
+  });
+
+  it('removes before the build the recorded images of deployments outside the keep list', async () => {
+    const fake = fakeDocker();
+    const app = { id: generateId('app'), slug: 'trail' };
+    const old = generateId('dep');
+    const kept = generateId('dep');
+    const images = await seed(app.id, old, imageId('d'), fake);
+    await writeRecord(new Workspace(root).imageRecordPath(app.id), [
+      { deploymentId: old, imageIds: [imageId('d')], names: [] },
+      { deploymentId: kept, imageIds: [imageId('e')], names: [] },
+    ]);
+    images.set(imageId('e'), { 'launchway.app': app.id, 'launchway.deployment': kept });
+    const job = payload({ app, retention: retention([kept]) });
+    manager(fake).deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    const rm = imageCalls(fake, 'rm');
+    expect(rm.map((c) => c.args)).toEqual([['image', 'rm', '--no-prune', '--', imageId('d')]]);
+    expect(fake.calls.indexOf(rm[0] as Call)).toBeLessThan(
+      fake.calls.findIndex((c) => c.args.includes('build')),
+    );
+    expect([...images.keys()]).toEqual([imageId('e')]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: kept, imageIds: [imageId('e')], names: [] },
+    ]);
+    const lines = logLines();
+    const beforeBuild = lines.slice(0, lines.indexOf('#1 building'));
+    expect(beforeBuild.filter((line) => line.startsWith('image cleanup: removed'))).toHaveLength(1);
+  });
+
+  it('makes no docker call before the build when the record has nothing to plan', async () => {
+    const fake = fakeDocker();
+    const job = payload({ retention: retention() });
+    manager(fake).deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(job.app.id);
+    const build = fake.calls.findIndex((c) => c.args.includes('build'));
+    expect(
+      fake.calls.slice(0, build).filter((c) => c.args[0] === 'image' || c.args[0] === 'container'),
+    ).toEqual([]);
+  });
+
+  it('a runner that rejects in the before phase leaves the deployment unaffected', async () => {
+    const fake = fakeDocker();
+    const app = { id: generateId('app'), slug: 'trail' };
+    const old = generateId('dep');
+    await seed(app.id, old, imageId('f'), fake);
+    fake.on.image = (call) => {
+      if (call.args.includes('--all')) throw new Error('daemon gone');
+      return {};
+    };
+    manager(fake).deploy('req-1', payload({ app, retention: retention() }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(results()[0]?.payload.outcome).toBe('succeeded');
+    expect(imageCalls(fake, 'rm')).toEqual([]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('f')], names: [] },
+    ]);
+  });
+
+  it('stop during the before phase ends the deployment as cancelled with one result and leaves its folder unprepared', async () => {
+    const fake = fakeDocker();
+    const app = { id: generateId('app'), slug: 'trail' };
+    const old = generateId('dep');
+    await seed(app.id, old, imageId('9'), fake);
+    fake.on.image = (call) => (call.args.includes('--all') ? blockUntilAborted(call) : {});
+    const deployments = manager(fake);
+    const job = payload({ app, retention: retention() });
+    deployments.deploy('req-1', job);
+    await waitFor(() => imageCalls(fake, 'ls').length === 1);
+    expect(deployments.cancel(job.deploymentId)).toBe(true);
+    await waitFor(() => results().length === 1);
+    await deployments.cancelApp(app.id);
+    expect(results().map((m) => m.payload)).toEqual([
+      { deploymentId: job.deploymentId, outcome: 'cancelled' },
+    ]);
+    await expect(stat(join(root, 'apps', app.id, job.deploymentId))).rejects.toThrow();
+    expect(fake.calls.some((c) => c.command === 'git' || c.args.includes('build'))).toBe(false);
+  });
+
+  /** Seeds one recorded image per deployment id and a daemon that holds them all. */
+  async function seedMany(appId: string, ids: string[], fake: FakeDocker) {
+    const images = new Map(
+      ids.map((id, index) => [
+        imageId(String(index + 1)),
+        { 'launchway.app': appId, 'launchway.deployment': id },
+      ]),
+    );
+    imageDaemon(fake, images);
+    await mkdir(join(root, 'apps', appId), { recursive: true });
+    await writeRecord(
+      new Workspace(root).imageRecordPath(appId),
+      ids.map((id, index) => ({
+        deploymentId: id,
+        imageIds: [imageId(String(index + 1))],
+        names: [],
+      })),
+    );
+    return images;
+  }
+
+  const infoLines = () => logLines().filter((line) => line.startsWith('image cleanup: '));
+  const newApp = () => ({ id: generateId('app'), slug: 'trail' });
+
+  it('after success keeps the current deployment and the newest keep-1 listed ones', async () => {
+    const fake = fakeDocker();
+    const app = newApp();
+    const [b, c, d] = [generateId('dep'), generateId('dep'), generateId('dep')].sort();
+    const images = await seedMany(app.id, [b as string, c as string, d as string], fake);
+    const job = payload({ app, retention: { keep: 3, keepDeploymentIds: [c, b, d] as string[] } });
+    const deployments = manager(fake);
+    deployments.deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(imageCalls(fake, 'rm').map((call) => call.args.at(-1))).toEqual([imageId('1')]);
+    expect([...images.keys()]).toEqual([imageId('2'), imageId('3')]);
+    expect((await recordOf(app.id)).map((entry) => entry.deploymentId)).toEqual([c, d]);
+    expect(infoLines()).toHaveLength(1);
+    expect(infoLines()[0]).toContain('spared: the newest 3 deployments');
+    expect(results()).toHaveLength(1);
+  });
+
+  it('plans at most 25 images in each phase', async () => {
+    const fake = fakeDocker();
+    const app = newApp();
+    const ids = Array.from({ length: 26 }, () => generateId('dep'));
+    const sha = (n: number) => `sha256:${n.toString(16).padStart(64, '0')}`;
+    const images = new Map(
+      ids.map((id, i) => [sha(i + 1), { 'launchway.app': app.id, 'launchway.deployment': id }]),
+    );
+    imageDaemon(fake, images);
+    // The daemon refuses every removal, so each phase meets the whole record again.
+    const base = fake.on.image;
+    fake.on.image = (call) => (call.args[1] === 'rm' ? { code: 1 } : (base?.(call) ?? {}));
+    await mkdir(join(root, 'apps', app.id), { recursive: true });
+    await writeRecord(
+      new Workspace(root).imageRecordPath(app.id),
+      ids.map((id, i) => ({ deploymentId: id, imageIds: [sha(i + 1)], names: [] })),
+    );
+    manager(fake).deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    const build = fake.calls.findIndex((c) => c.args.includes('build'));
+    const rm = imageCalls(fake, 'rm').map((c) => fake.calls.indexOf(c));
+    expect(rm.filter((at) => at < build)).toHaveLength(25);
+    expect(rm.filter((at) => at > build)).toHaveLength(25);
+  });
+
+  it('stops each phase at its time limit of 45 seconds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    const base = fake.on.image;
+    fake.on.image = (call) => {
+      // The inspect takes longer than the phase's budget.
+      if (call.args[1] === 'inspect') vi.setSystemTime(Date.now() + 45_001);
+      return base?.(call) ?? {};
+    };
+    manager(fake).deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
+    // No waitFor here: it reads the clock this case moves.
+    await settled(app.id);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(imageCalls(fake, 'rm')).toEqual([]);
+    expect(infoLines()).toHaveLength(2);
+    for (const line of infoLines()) expect(line).toContain('stopped at the time limit');
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
+  });
+
+  it('does not run the after phase after a failed or a cancelled deployment', async () => {
+    for (const how of ['failed', 'cancelled'] as const) {
+      messages = [];
+      const fake = fakeDocker();
+      const app = newApp();
+      const old = generateId('dep');
+      await seedMany(app.id, [old], fake);
+      if (how === 'failed') fake.on.up = () => ({ code: 1 });
+      else fake.on.up = blockUntilAborted;
+      const deployments = manager(fake);
+      const job = payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } });
+      deployments.deploy('req-1', job);
+      if (how === 'cancelled') {
+        await waitFor(() => fake.calls.some((c) => c.args.includes('up')));
+        deployments.cancel(job.deploymentId);
+      }
+      await waitFor(() => results().length === 1);
+      await settled(app.id);
+      expect(results()[0]?.payload.outcome).toBe(how);
+      expect(imageCalls(fake, 'rm')).toEqual([]);
+      expect(infoLines()).toEqual([]);
+      expect(await recordOf(app.id)).toEqual([
+        { deploymentId: old, imageIds: [imageId('1')], names: [] },
+      ]);
+    }
+  });
+
+  it('a failing removal leaves the deployment succeeded and sends no second result', async () => {
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    const base = fake.on.image;
+    fake.on.image = (call) => (call.args[1] === 'rm' ? { code: 1 } : (base?.(call) ?? {}));
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(imageCalls(fake, 'rm')).toHaveLength(1);
+    expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
+  });
+
+  it('a runner that rejects in the after phase sends no second result', async () => {
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    fake.on.image = (call) => {
+      if (call.args.includes('--all')) throw new Error('daemon gone');
+      return {};
+    };
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    // The after phase was reached: its listing is the only one that asks for all images.
+    expect(imageCalls(fake, 'ls').filter((c) => c.args.includes('--all'))).toHaveLength(1);
+    expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
+  });
+
+  it('writes exactly one info line after a successful deployment', async () => {
+    const fake = fakeDocker();
+    const deployments = manager(fake);
+    const job = payload({ retention: retention() });
+    deployments.deploy('req-1', job);
+    await waitFor(() => results().length === 1);
+    await settled(job.app.id);
+    expect(infoLines()).toHaveLength(1);
+    expect(infoLines()[0]).toContain('removed 0 of older deployments');
+  });
+
+  /** An after phase whose `rm` is held until `release` is called or its signal aborts. */
+  async function heldRemoval() {
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    const base = fake.on.image;
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fake.on.image = (call) => {
+      if (call.args[1] !== 'rm') return base?.(call) ?? {};
+      return Promise.race([blockUntilAborted(call), released.then(() => base?.(call) ?? {})]);
+    };
+    return { fake, app, old, release };
+  }
+
+  it('stop of the app aborts a running after phase', async () => {
+    const { fake, app, old } = await heldRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    await waitFor(() => results().length === 1 && imageCalls(fake, 'rm').length === 1);
+    await deployments.cancelApp(app.id);
+    expect(results()).toHaveLength(1);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
+  });
+
+  it('shutdown aborts a running after phase', async () => {
+    const { fake, app, old } = await heldRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    await waitFor(() => results().length === 1 && imageCalls(fake, 'rm').length === 1);
+    await deployments.shutdown(60_000);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
+  });
+
+  it('stop after a successful build still records its images', async () => {
+    const fake = fakeDocker();
+    fake.on.up = blockUntilAborted;
+    builds(fake, [imageId('a')]);
+    const deployments = manager(fake);
+    const job = payload();
+    deployments.deploy('req-1', job);
+    await waitFor(() => fake.calls.some((c) => c.args.includes('up')));
+    deployments.cancel(job.deploymentId);
+    await waitFor(() => results().length === 1);
+    await deployments.cancelApp(job.app.id);
+    expect(results()[0]?.payload.outcome).toBe('cancelled');
+    expect(await recordOf(job.app.id)).toEqual([
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [WEB_NAME] },
+    ]);
+  });
+
+  it('stop during the build still records its images', async () => {
+    const fake = fakeDocker();
+    fake.on.build = blockUntilAborted;
+    builds(fake, [imageId('a')]);
+    const deployments = manager(fake);
+    const job = payload();
+    deployments.deploy('req-1', job);
+    await waitFor(() => fake.calls.some((c) => c.args.includes('build')));
+    deployments.cancel(job.deploymentId);
+    await waitFor(() => results().length === 1);
+    await deployments.cancelApp(job.app.id);
+    expect(results()[0]?.payload.outcome).toBe('cancelled');
+    expect(await recordOf(job.app.id)).toEqual([
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [WEB_NAME] },
+    ]);
+  });
+
+  /** A daemon whose removal replaces the record by a folder, so the record's write must fail. */
+  async function writeFailingRemoval() {
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    const base = fake.on.image;
+    const path = new Workspace(root).imageRecordPath(app.id);
+    fake.on.image = async (call) => {
+      const answer = (await base?.(call)) ?? {};
+      if (call.args[1] === 'rm') {
+        await rm(path, { force: true });
+        await mkdir(join(path, 'blocked'), { recursive: true });
+      }
+      return answer;
+    };
+    return { fake, app, old };
+  }
+
+  it('a failing record write in the before phase leaves the deployment succeeded', async () => {
+    const { fake, app } = await writeFailingRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(imageCalls(fake, 'rm')).toHaveLength(1);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(
+      logLines().filter((line) => line.startsWith('image cleanup warning: the cleanup before')),
+    ).toHaveLength(1);
+  });
+
+  it('a failing record write in the after phase sends no second result', async () => {
+    const { fake, app, old } = await writeFailingRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(imageCalls(fake, 'rm')).toHaveLength(1);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(
+      logLines().filter((line) => line.startsWith('image cleanup warning: the cleanup after')),
+    ).toHaveLength(1);
+  });
+
+  it('a queued second deployment of the app starts after the after phase', async () => {
+    const { fake, app, old, release } = await heldRemoval();
+    const deployments = manager(fake);
+    deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
+    deployments.deploy('req-2', payload({ app }));
+    await waitFor(() => results().length === 1 && imageCalls(fake, 'rm').length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fake.calls.filter((c) => c.command === 'git' && c.args[0] === 'clone')).toHaveLength(1);
+    release();
+    await waitFor(() => results().length === 2);
+    await settled(app.id);
+    expect(results().map((m) => m.id)).toEqual(['req-1', 'req-2']);
+  });
+
+  const warningLines = () => logLines().filter((line) => line.startsWith('image cleanup warning:'));
+
+  /**
+   * A deployment whose first attempt fails at the pull, `between` the attempts, and the second
+   * attempt under the same id; then a later deployment at keep 1.
+   */
+  async function retried(
+    between: (engine: ReturnType<typeof statefulEngine>, job: DeployPayload) => void,
+  ) {
+    const fake = fakeDocker();
+    const engine = statefulEngine(fake);
+    const deployments = manager(fake);
+    const app = newApp();
+    const first = payload({ app });
+    engine.build(first, imageId('a'));
+    fake.on.pull = () => ({ code: 1 });
+    deployments.deploy('req-1', first);
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(results()[0]?.payload.outcome).toBe('failed');
+    between(engine, first);
+    delete fake.on.pull;
+    deployments.deploy('req-2', first);
+    await waitFor(() => results().length === 2);
+    await settled(app.id);
+    const warnedByAttempts = warningLines();
+    const later = payload({
+      app,
+      retention: { keep: 1, keepDeploymentIds: [first.deploymentId] },
+    });
+    engine.build(later, imageId('b'));
+    deployments.deploy('req-3', later);
+    await waitFor(() => results().length === 3);
+    await settled(app.id);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['failed', 'succeeded', 'succeeded']);
+    const removed = imageCalls(fake, 'rm').map((call) => call.args.at(-1));
+    return { engine, app, first, removed, warnedByAttempts };
+  }
+
+  it('a name given between two attempts of a deployment keeps its image', async () => {
+    const { engine, app, first, removed } = await retried(({ images }) => {
+      images.get(imageId('a'))?.tags.push('operator/keep:1');
+    });
+    expect(removed).toEqual([]);
+    expect(engine.images.has(imageId('a'))).toBe(true);
+    expect((await recordOf(app.id))[0]).toEqual({
+      deploymentId: first.deploymentId,
+      imageIds: [imageId('a')],
+      names: [WEB_NAME],
+    });
+    expect(warningLines()).toHaveLength(1);
+  });
+
+  it('an image committed between two attempts is never recorded or removed', async () => {
+    const commits = [imageId('c'), imageId('d')];
+    const { engine, app, removed, warnedByAttempts } = await retried(
+      ({ images, labelsOf }, job) => {
+        const labels = labelsOf(job.app.id, job.deploymentId);
+        images.set(imageId('c'), { labels, tags: ['operator/commit:1'] });
+        images.set(imageId('d'), { labels, tags: [] });
+      },
+    );
+    expect(removed).toEqual([imageId('a')]);
+    for (const id of commits) expect(engine.images.has(id)).toBe(true);
+    expect((await recordOf(app.id)).flatMap((entry) => entry.imageIds)).toEqual([imageId('b')]);
+    expect(warnedByAttempts).toEqual([
+      "image cleanup warning: 2 images carry this deployment's labels but none of the names its build gives; not recorded",
+    ]);
   });
 });
 

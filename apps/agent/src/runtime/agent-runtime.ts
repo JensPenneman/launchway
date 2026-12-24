@@ -78,7 +78,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     neutralDir: () => workspace.neutralDir(),
     ...(options.maxLogStreams ? { maxStreams: options.maxLogStreams } : {}),
   });
-  const apps = new AppOps({ ...shared, workspace });
+  // Aborted first at shutdown: ends a running image removal on remove.
+  const stopping = new AbortController();
+  const apps = new AppOps({ ...shared, workspace, signal: stopping.signal });
   const handle = createRequestHandler({
     logger,
     send: outbox.send,
@@ -94,6 +96,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     activeCheckRunIds: () => checks.activeCheckRunIds(),
     sweepChecks: (scope) => checks.sweep(scope),
     shutdown: async (graceMs) => {
+      stopping.abort();
       logStreams.stopAll();
       await Promise.all([deployments.shutdown(graceMs), checks.shutdown(graceMs)]);
       outbox.flush();

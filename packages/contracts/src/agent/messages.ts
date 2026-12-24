@@ -13,6 +13,7 @@ import {
 import { AppLogLine, DeploymentFailureReason, LogLine, ServiceStatus } from '../deployments.js';
 import { AppId, CheckRunId, DeploymentId, NodeId } from '../ids.js';
 import { AllowedBindRoots, DockerInfo, NODE_CREDENTIAL_PATTERN } from '../nodes.js';
+import { ImageKeepPerApp, MAX_IMAGE_KEEP_PER_APP } from '../settings.js';
 import { z } from '../zod.js';
 import { AgentError, MessageId } from './protocol.js';
 
@@ -184,6 +185,26 @@ export const DeployPolicy = z.object({
 });
 export type DeployPolicy = z.infer<typeof DeployPolicy>;
 
+/**
+ * Image keep set of a production deployment: the newest `keep` successful production deployments
+ * of the app on this node, other than this one. The server sends it inside `retention`; the agent
+ * parses that part with this schema and removes nothing when it does not match.
+ */
+export const DeployRetention = z
+  .strictObject({
+    keep: ImageKeepPerApp,
+    keepDeploymentIds: z.array(DeploymentId).max(MAX_IMAGE_KEEP_PER_APP),
+  })
+  .refine(
+    (retention) => new Set(retention.keepDeploymentIds).size === retention.keepDeploymentIds.length,
+    { message: 'Deployment ids must be unique', path: ['keepDeploymentIds'] },
+  )
+  .refine((retention) => retention.keepDeploymentIds.length <= retention.keep, {
+    message: 'At most keep deployment ids',
+    path: ['keepDeploymentIds'],
+  });
+export type DeployRetention = z.infer<typeof DeployRetention>;
+
 export const DeployPayload = z.object({
   deploymentId: DeploymentId,
   app: z.object({ id: AppId, slug: AppSlug }),
@@ -218,6 +239,7 @@ export const DeployPayload = z.object({
     ),
   }),
   policy: DeployPolicy.optional(),
+  retention: z.unknown().optional().describe('parsed by the receiver; absent from older servers'),
 });
 export type DeployPayload = z.infer<typeof DeployPayload>;
 
@@ -282,6 +304,10 @@ export type AppTargetPayload = z.infer<typeof AppTargetPayload>;
 
 export const RemovePayload = AppTargetPayload.extend({
   removeVolumes: z.boolean().describe('compose down --volumes (explicit "delete data" only)'),
+  removeImages: z
+    .unknown()
+    .optional()
+    .describe('parsed by the receiver; absent from older servers'),
 });
 export type RemovePayload = z.infer<typeof RemovePayload>;
 

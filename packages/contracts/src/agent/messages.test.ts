@@ -3,8 +3,10 @@ import { generateId } from '../ids.js';
 import {
   AGENT_TO_SERVER_TYPES,
   DeployMessage,
+  DeployRetention,
   parseAgentToServerMessage,
   parseServerToAgentMessage,
+  RemovePayload,
   SERVER_TO_AGENT_TYPES,
 } from './messages.js';
 import { AGENT_PROTOCOL_VERSION, isSupportedProtocolVersion } from './protocol.js';
@@ -195,5 +197,73 @@ describe('deployment.result failure reasons', () => {
       JSON.stringify({ ...failed, payload: { ...failed.payload, reason: 'flaky' } }),
     );
     expect(parsed).toMatchObject({ ok: false, reason: 'invalid-payload' });
+  });
+});
+
+describe('image retention parts of agent messages', () => {
+  const deployPayload = {
+    deploymentId: generateId('dep'),
+    app: { id: generateId('app'), slug: 'trail' },
+    source: {
+      cloneUrl: 'https://github.com/jenspenneman/trail.git',
+      ref: 'v1.2.0',
+      commitSha: '3f786850e387550fdab836ed7e6dc881de23001b',
+      authorization: null,
+    },
+    build: { kind: 'compose', composeFiles: ['compose.yaml'] },
+    env: {},
+    routes: [],
+    network: { proxyNetwork: 'launchway-proxy', publishOnIp: null },
+  };
+
+  it('DeployRetention accepts a list up to keep and rejects a longer one, duplicates and wrong prefixes', () => {
+    const keepDeploymentIds = [generateId('dep'), generateId('dep')];
+    expect(DeployRetention.safeParse({ keep: 2, keepDeploymentIds }).success).toBe(true);
+    expect(DeployRetention.safeParse({ keep: 1, keepDeploymentIds }).success).toBe(false);
+    expect(
+      DeployRetention.safeParse({
+        keep: 2,
+        keepDeploymentIds: [keepDeploymentIds[0], keepDeploymentIds[0]],
+      }).success,
+    ).toBe(false);
+    expect(
+      DeployRetention.safeParse({ keep: 2, keepDeploymentIds: [generateId('app')] }).success,
+    ).toBe(false);
+    expect(DeployRetention.safeParse({ keep: 2, keepDeploymentIds, extra: true }).success).toBe(
+      false,
+    );
+  });
+
+  it('a deploy payload without retention parses', () => {
+    expect(
+      DeployMessage.safeParse({ id: 'req-5', type: 'deploy', payload: deployPayload }).success,
+    ).toBe(true);
+  });
+
+  it('a deploy payload with any retention value still parses', () => {
+    for (const retention of [null, 'keep', 42, { keep: 0 }, { keep: 2, keepDeploymentIds: 'x' }]) {
+      expect(
+        DeployMessage.safeParse({
+          id: 'req-6',
+          type: 'deploy',
+          payload: { ...deployPayload, retention },
+        }).success,
+      ).toBe(true);
+    }
+  });
+
+  it('unknown top-level keys of a deploy payload are stripped', () => {
+    const parsed = DeployMessage.parse({
+      id: 'req-7',
+      type: 'deploy',
+      payload: { ...deployPayload, somethingNew: 1 },
+    });
+    expect(parsed.payload).not.toHaveProperty('somethingNew');
+  });
+
+  it('a remove payload with or without removeImages parses', () => {
+    const remove = { appId: generateId('app'), slug: 'trail', removeVolumes: false };
+    expect(RemovePayload.safeParse(remove).success).toBe(true);
+    expect(RemovePayload.safeParse({ ...remove, removeImages: true }).success).toBe(true);
   });
 });

@@ -20,6 +20,8 @@ export class FakeAgentGateway implements AgentGateway {
   readonly deployed: { nodeId: NodeId; payload: DeployPayload }[] = [];
   readonly cancelled: { nodeId: NodeId; deploymentId: DeploymentId }[] = [];
   readonly removed: { nodeId: NodeId; app: AppTarget; removeVolumes: boolean }[] = [];
+  /** Removals sent with `removeImages`, in order (the other removals stay in `removed`). */
+  readonly imageRemovals: { nodeId: NodeId; app: AppTarget }[] = [];
   readonly stopped: { nodeId: NodeId; app: AppTarget }[] = [];
   services: ServiceStatus[] = [];
   logLines: AppLogLine[] = [];
@@ -96,9 +98,15 @@ export class FakeAgentGateway implements AgentGateway {
     return this.services.map((s) => ({ ...s, state: 'exited' as const }));
   }
 
-  async removeApp(nodeId: NodeId, app: AppTarget, removeVolumes: boolean): Promise<void> {
+  async removeApp(
+    nodeId: NodeId,
+    app: AppTarget,
+    removeVolumes: boolean,
+    options?: { removeImages?: boolean },
+  ): Promise<void> {
     this.require(nodeId);
     this.removed.push({ nodeId, app, removeVolumes });
+    if (options?.removeImages) this.imageRemovals.push({ nodeId, app });
   }
 
   async appStatus(nodeId: NodeId, _app: AppTarget): Promise<ServiceStatus[]> {

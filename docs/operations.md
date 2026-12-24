@@ -971,6 +971,116 @@ For branch pushes, tag the image with the commit
 (`ghcr.io/acme/trail:sha-${LAUNCHWAY_COMMIT_SHA_SHORT}` in Compose and
 `sha-${GITHUB_SHA::7}` in CI); the retries cover the time the build takes.
 
+## Disk use
+
+Launchway builds the images of a deployment on its node and removes the images
+of older deployments, apart from the exceptions below. A rollback rebuilds from
+source, and the engine's build cache makes that fast; older images are not what
+a rollback needs. It removes only images that its own agent recorded right after
+a build, for the app that built them, and only while every name they carry, by
+tag or by digest, is one their build gave them
+([ADR 0024](adr/0024-remove-only-recorded-images.md)). A digest reference in the
+repository of one of those names counts as the build's own, so it does not keep
+an image. Images that were pulled, committed or built by hand are never removed,
+with one exception: an image built by hand or committed that carries an app's
+id, the id of its pending deployment and a name that this deployment's build
+gives is taken for the build's own image. An image that a container, in any
+state, runs from or mounts stays, within the limits below.
+
+**Limits of the checks.** The agent looks at the containers and at an image's
+names before it removes the image, not while it does. Three narrow moments are
+accepted:
+
+- A container mounts an image through a name its build did not give, and that
+  name has since moved to another image or been removed. The engine reports only
+  the name, so the image can be removed although the container mounts it.
+- A container starts to mount an image after the containers were read in that
+  removal step. The image can still be removed.
+- A name is given to an image between the last look at it and its removal. The
+  agent does not see that name.
+
+**What is spared.** The setting `imageKeepPerApp` (**Settings → Platform**,
+default 2, from 1 to 10) is the kept number: how many of an app's newest
+successful production deployments the cleanup spares on a node. Launchway never
+removes their images. It keeps no stock of older images: the engine may remove
+an older build by itself (see *Image stores*). Previews are not counted. Before
+a build, the cleanup spares that number of earlier deployments, because the new
+one has yet to succeed; removing the older images first makes room for the new
+build.
+
+**Image stores.** On the classic image store an older build stays on disk as an
+unnamed image until Launchway removes it. On the containerd image store the
+engine may remove an older build by itself as soon as a newer build takes its
+name, even while a container still runs from it; Launchway then finds it gone.
+Images named per deployment (for example with `${LAUNCHWAY_DEPLOYMENT_ID}` in
+the tag) stay on both stores until Launchway removes them. Launchway asks the
+engine about each image by its own id, so both stores lead to the same record.
+
+When two services of an app build under the same image name, only one of the
+two builds keeps it. On the classic image store the other stays on disk as an
+unnamed image that this cleanup never removes. To remove it, use the engine's
+own cleanup of unnamed images, `docker image prune`; it removes every unnamed
+image on the node that no container uses, not only Launchway's. On the
+containerd image store the engine drops that build itself. Giving each service
+its own image name avoids this.
+
+An app that sets `COMPOSE_COMPATIBILITY` gets default image names with `_`,
+which the agent does not recognise: the images of its services without an
+`image` name of their own stay, with a warning.
+
+**When removal runs.**
+
+- Before a build, the images of deployments outside the kept number are
+  removed first. The line for this step is written only when it had work.
+- After a successful production deployment, the images of older deployments
+  outside the kept number are removed. This runs after the result is reported,
+  but it holds the app's queue: the next deployment of the app waits for it,
+  for at most 45 s.
+- Never after a failed or cancelled deployment.
+- A preview's images are removed when the preview closes, after its containers
+  are down.
+- Deleting an app does not remove its images for now; they stay on the node
+  until you remove them.
+
+Each removal step before or after a deployment removes at most 25 images and runs for
+at most 45 s. The removal when a preview closes removes at most 100 images and
+runs for at most 30 s.
+
+**What the log says.** After a successful deployment the log gets one info line,
+for example
+`image cleanup: recorded 2 images of this deployment; removed 3 of older
+deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); spared: the newest 2
+deployments`. The line before a build leaves out the recorded part, because
+nothing is recorded yet. The words mean:
+
+- *in use*: a container, in any state, runs from this image or mounts it (a
+  mount of type `image`, by the image's id or by a name its build gave it). It
+  stays and is checked again next time.
+- *gone*: the engine no longer has the image: it was removed outside Launchway,
+  or the engine removed it when a newer build took its name. Launchway decides
+  this only when the engine answered and an inspect of that very image did not
+  return it. It leaves the record quietly.
+- *still tagged*: the image carries a name its own build did not give it, by
+  tag or by digest, or names in more than one repository (for example extra
+  build tags). Launchway leaves it in place and writes a warning line; once the
+  other names are gone, a later cleanup removes it. A digest reference in the
+  repository of a name the build gave does not count as another name.
+- *unknown*: Launchway could not confirm the image's state. It stays, and a
+  warning line is written. This also covers images Launchway leaves because it
+  could not read the containers.
+
+Each removal step writes at most one warning line in addition to the agent's
+logger output. Recording can write one as well: a named image that carries the
+deployment's labels but none of the names its build gives, such as one
+committed from its container under another name, is not recorded and stays.
+
+**Before this version.** Nothing that exists before the upgrade is removed: the
+record starts empty. Images from earlier deployments stay until you remove them
+yourself, once, after checking what is in use.
+
+**Build cache.** The build cache is not part of this. The engine's own build
+garbage collection (the daemon's `builder.gc` configuration) bounds it.
+
 ## Upgrade
 
 In the install directory:
@@ -1005,6 +1115,19 @@ docker compose -f compose.agent.yaml up -d
 
 The control plane refuses agents that speak an incompatible protocol version;
 the UI shows those nodes with an error until they are upgraded.
+
+### Upgrading to the version with image cleanup
+
+- **Order.** Upgrade the server first; its own agent follows within seconds.
+  Upgrade the agents on other nodes by hand, as above. In between nothing is
+  removed: an agent without the server's part only records.
+- **First removal.** The record starts empty at the upgrade. With the default
+  kept number of 2, the first cleanup with work comes with the third successful
+  deployment after the upgrade. On the containerd image store its line may count
+  the older images as gone, because the engine removed them already.
+- **Going back.** Migration 0013 (the kept number) has no down path: restore
+  the backup taken before the upgrade. An older agent ignores the record and
+  the labels, and a later upgrade reads stale entries as gone.
 
 ### Upgrading to the version with checks on a chosen node
 

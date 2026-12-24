@@ -59,6 +59,19 @@ export const NotifyToken = z
   .max(512)
   .regex(/^[\x21-\x7e]+$/, 'Must be printable ASCII without spaces (it travels in a header)');
 
+/** Largest image keep count per app that the platform accepts. */
+export const MAX_IMAGE_KEEP_PER_APP = 10;
+/** Image keep count per app when the setting was never changed. */
+export const DEFAULT_IMAGE_KEEP_PER_APP = 2;
+
+/** How many of an app's newest successful production deployments the image cleanup spares on a node. */
+export const ImageKeepPerApp = z.number().int().min(1).max(MAX_IMAGE_KEEP_PER_APP).openapi({
+  description:
+    "How many of an app's newest successful production deployments the image cleanup spares on a node; it removes the images it built for older ones (after a deployment; before a build it spares one more). The engine may remove a replaced image by itself sooner. Previews are not counted; their images are removed when they close. Needs agents of this version",
+  example: DEFAULT_IMAGE_KEEP_PER_APP,
+});
+export type ImageKeepPerApp = z.infer<typeof ImageKeepPerApp>;
+
 /** Platform settings (a single record). */
 export const Settings = z
   .object({
@@ -107,6 +120,7 @@ export const Settings = z
         'Queued check runs a node may hold, all apps together; runs beyond it end at once with error, reason queue-full',
       example: 100,
     }),
+    imageKeepPerApp: ImageKeepPerApp,
     notifyUrlSet: z.boolean().openapi({
       description:
         'Whether an ntfy topic URL is stored; the URL is write-only because the topic name can be the secret (read-only)',
@@ -138,6 +152,7 @@ export const UpdateSettingsInput = z
     checkConcurrency: CheckConcurrency.optional(),
     checkMaxQueuedPerApp: CheckQueueLimit.optional(),
     checkMaxQueuedPerNode: CheckQueueLimit.optional(),
+    imageKeepPerApp: ImageKeepPerApp.optional(),
     notifyUrl: NotifyUrl.nullable().optional(),
     notifyToken: NotifyToken.nullable().optional(),
   })

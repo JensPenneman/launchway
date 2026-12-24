@@ -534,8 +534,8 @@ export function createPreviewsService(
         continue;
       }
       try {
-        // Preview data is disposable: its named volumes go too.
-        await deps.agents.removeApp(nodeId, target, true);
+        // Preview data is disposable: its named volumes and its recorded images go too.
+        await deps.agents.removeApp(nodeId, target, true, { removeImages: true });
       } catch (error) {
         if (!(error instanceof AgentUnavailableError)) {
           logger.warn(

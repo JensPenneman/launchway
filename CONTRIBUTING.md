@@ -159,7 +159,11 @@ migration that has been merged to `main`; add a new one instead.
   install scripts only for packages allowed in `allowBuilds`.
 - TypeScript is deliberately pinned to 5.9.3; do not upgrade it to 7.x
   ([ADR 0008](docs/adr/0008-pnpm-turborepo-biome-toolchain.md)).
-- Dependabot opens grouped dependency updates every week.
+- Dependabot opens grouped dependency updates every week. A pull request that
+  only Dependabot has changed merges itself once the required checks are green
+  (`.github/workflows/dependabot-auto-merge.yml`). Major updates, Biome, knip,
+  TypeScript and a new pin in that workflow wait for a person. A branch that fell behind `main` waits
+  until it is rebased (comment `@dependabot rebase`).
 
 ## Releases
 
@@ -168,6 +172,10 @@ version and collects the changelog from the Conventional Commits on `main`.
 Every commit on `main` carries the maintainer's GPG signature, so that pull
 request is never merged on GitHub. The maintainer publishes it with a script,
 from a clean `main` that is up to date with `origin`:
+
+A merge that Dependabot's auto-merge made starts no workflow run on `main`. If
+it was the last merge, run `gh workflow run release-please.yml` and wait for it
+before the script.
 
 ```sh
 scripts/release.sh   # asks before it changes anything; --yes skips the questions

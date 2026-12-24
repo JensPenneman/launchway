@@ -1,0 +1,102 @@
+name: Dependabot auto-merge
+
+# Turns on GitHub's auto-merge for Dependabot's pull requests, so that one
+# merges once every required check of the ruleset is green.
+#
+# pull_request, not pull_request_target, which GitHub refuses on public
+# repositories by default. So the workflow is read from the pull request:
+# Dependabot can only move the pin of an action in it, and such a pull request
+# is left to a person before the action runs. Nothing here may check out or run
+# anything from the pull request.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Auto-merge
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # enable auto-merge
+      pull-requests: write # enable auto-merge
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+    steps:
+      # Every run starts from "off": someone else may have pushed, or a rebase
+      # may have brought in an update that waits for a person.
+      - name: Withdraw an earlier auto-merge
+        run: |
+          enabled=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [[ "$enabled" == true ]]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
+
+      # The action only looks at the first commit, so every commit is checked
+      # here: written by Dependabot, committed by it or by GitHub for it, with
+      # a verified signature, and ending at the head this run is about. A pull
+      # request that changes this workflow (a new pin of the action below)
+      # waits for a person, so the new code never gets the writing token.
+      - name: Check that nobody else changed the pull request
+        id: commits
+        if: github.actor == 'dependabot[bot]'
+        env:
+          PR_API: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+          COUNT: ${{ github.event.pull_request.commits }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          files=$(gh api --paginate "$PR_API/files?per_page=100" --jq '.[].filename')
+          if grep -qx '.github/workflows/dependabot-auto-merge.yml' <<<"$files"; then
+            echo "::notice::Changes the auto-merge workflow: left to a person."
+            exit 0
+          fi
+          list=$(gh api --paginate "$PR_API/commits?per_page=100" --jq '.[] | [.sha,
+            (.author.login == "dependabot[bot]"
+              and (.committer.login == "dependabot[bot]" or .committer.login == "web-flow")
+              and .commit.verification.verified)] | @tsv')
+          if [[ $(wc -l <<<"$list") -eq $COUNT ]] &&
+            ! grep -qv $'\ttrue$' <<<"$list" &&
+            [[ $(tail -n 1 <<<"$list") == "$HEAD_SHA"$'\t'true ]]; then
+            echo "bot-only=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice::Not only Dependabot's commits: left to a person."
+          fi
+
+      - name: Read what the pull request updates
+        id: meta
+        if: steps.commits.outputs.bot-only == 'true'
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      # Left to a person: majors (of a group, its highest update), Biome and
+      # knip, whose releases change what the checks accept, and TypeScript,
+      # for the same reason. Squash, the only method the ruleset allows.
+      - name: Enable auto-merge
+        if: >-
+          steps.commits.outputs.bot-only == 'true' &&
+          steps.meta.outputs.update-type != 'version-update:semver-major' &&
+          steps.meta.outputs.dependency-group != 'biome' &&
+          steps.meta.outputs.dependency-group != 'knip' &&
+          !contains(format(', {0}, ', steps.meta.outputs.dependency-names), ', typescript, ')
+        env:
+          PR_ID: ${{ github.event.pull_request.node_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api graphql -f id="$PR_ID" -f head="$HEAD_SHA" -f query='
+            mutation($id: ID!, $head: GitObjectID!) {
+              enablePullRequestAutoMerge(
+                input: { pullRequestId: $id, expectedHeadOid: $head, mergeMethod: SQUASH }
+              ) {
+                clientMutationId
+              }
+            }'

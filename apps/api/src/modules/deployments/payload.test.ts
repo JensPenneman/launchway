@@ -4,7 +4,6 @@ import {
   buildDeployPayload,
   type DeployPayloadInput,
   InvalidDeployPayloadError,
-  retentionOrNull,
   toRetention,
 } from './payload.js';
 
@@ -302,14 +301,6 @@ describe('retention in the deploy message', () => {
   it('an invalid retention is logged as an error and left out of the payload', () => {
     const result = toRetention(1, kept);
     expect(result).toEqual({ ok: false, reason: 'retention is invalid at keepDeploymentIds' });
-    const reasons: string[] = [];
-    expect(retentionOrNull(1, kept, (reason) => reasons.push(reason))).toBeUndefined();
-    expect(reasons).toEqual(['retention is invalid at keepDeploymentIds']);
-    expect(retentionOrNull(2, kept, (reason) => reasons.push(reason))).toEqual({
-      keep: 2,
-      keepDeploymentIds: kept,
-    });
-    expect(reasons).toHaveLength(1);
     expect(buildDeployPayload(input()).retention).toBeUndefined();
   });
 });

@@ -90,18 +90,6 @@ export function toRetention(keep: number, ids: readonly DeploymentId[]): Retenti
   return { ok: false, reason: `retention is invalid at ${[...new Set(paths)].join(', ')}` };
 }
 
-/** The retention part to send, or undefined after `onInvalid` was told why it was left out. */
-export function retentionOrNull(
-  keep: number,
-  ids: readonly DeploymentId[],
-  onInvalid: (reason: string) => void,
-): DeployRetention | undefined {
-  const result = toRetention(keep, ids);
-  if (result.ok) return result.retention;
-  onInvalid(result.reason);
-  return undefined;
-}
-
 /** Raised when the assembled payload violates the agent contract (values are never included). */
 export class InvalidDeployPayloadError extends Error {
   override readonly name = 'InvalidDeployPayloadError';

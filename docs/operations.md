@@ -973,8 +973,9 @@ For branch pushes, tag the image with the commit
 
 ## Disk use
 
-Launchway builds the images of a deployment on its node and keeps them, so a
-rollback can rebuild quickly from the build cache. It removes only images that
+Launchway builds the images of a deployment on its node and keeps those of the
+newest deployments. A rollback rebuilds from source, and the engine's build
+cache makes that fast; the kept images are not what a rollback needs. It removes only images that
 its own agent recorded right after a build, for the app that built them
 ([ADR 0024](adr/0024-remove-only-recorded-images.md)). Images that were pulled,
 committed or built by hand are never removed, and neither are images in use.
@@ -1008,7 +1009,8 @@ runs for at most 30 s.
 **What the log says.** After a successful deployment the log gets one info
 line, for example `image cleanup: recorded 2 images of this deployment; removed
 3 of older deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); keeping 2
-deployments`. The words mean:
+deployments`. The line before a build leaves out the recorded part, because
+nothing is recorded yet. The words mean:
 
 - *in use*: a container, in any state, uses the image. It stays and is checked
   again next time.

@@ -31,7 +31,7 @@ the removal must never be forced.
    untagged parents. Each phase looks at an id again before it removes it. A
    refused removal is checked against the containers before it counts as in
    use or gone.
-3. **The kept number is the way back.** Each deploy message of a production
+3. **A kept number of deployments keeps its images.** Each deploy message of a production
    deployment carries the kept number and the newest successful production
    deployments of the app on that node. Their ids and the current deployment's
    ids are never planned, whichever entry lists them. Previews never count;

@@ -152,6 +152,9 @@ Automatic deployments retry while their image does not exist yet
 
 ### What the agent does for one deployment
 
+At the start, before the checkout, the agent removes recorded images outside the
+kept number ([Disk use](operations.md#disk-use)).
+
 1. `git clone --depth 1 --branch <ref>` (or fetch a SHA) into
    `/var/lib/launchway/apps/<appId>/<deploymentId>`. Credentials are passed with
    `-c http.extraHeader="Authorization: basic <token>"`, never written to disk.
@@ -184,8 +187,7 @@ Automatic deployments retry while their image does not exist yet
 4. `docker compose -p launchway-<slug> --project-directory <dir> -f … build --pull`
    then `pull`, then `up -d --wait --remove-orphans`. Every line of output is
    streamed as a log line. Right after the build the agent records the images
-   it produced for this deployment; before the build it removes recorded
-   images outside the kept number ([Disk use](operations.md#disk-use)).
+   it produced for this deployment ([Disk use](operations.md#disk-use)).
 5. Report the result: per service the container ID, state, health and
    published ports. The control plane marks the deployment `running`,
    supersedes the previous one, regenerates the edge config, and prunes old

@@ -91,13 +91,15 @@ jobs:
         run: pnpm test:integration
 
   image-cleanup:
-    name: Image cleanup (${{ matrix.store }})
+    name: Image cleanup (${{ matrix.store }}, ${{ matrix.engine }} engine)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         store: [classic, containerd]
+        # The engine the hosted machines bring, and the current major release.
+        engine: [preinstalled, v29.10.2]
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,8 +109,17 @@ jobs:
       - name: Set up toolchain
         uses: ./.github/actions/setup
 
+      # Sets the image store through the same daemon setting as the step below.
+      - name: Set up the engine
+        if: matrix.engine != 'preinstalled'
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
+        with:
+          version: ${{ matrix.engine }}
+          daemon-config: |
+            {"features": {"containerd-snapshotter": ${{ matrix.store == 'containerd' }}}}
+
       - name: Switch Docker to the containerd image store
-        if: matrix.store == 'containerd'
+        if: matrix.store == 'containerd' && matrix.engine == 'preinstalled'
         run: |
           sudo mkdir -p /etc/docker
           if [ -s /etc/docker/daemon.json ]; then
@@ -120,10 +131,17 @@ jobs:
           sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
           sudo systemctl restart docker
 
-      - name: Check the image store
+      - name: Check the engine and its image store
         env:
           STORE: ${{ matrix.store }}
+          ENGINE: ${{ matrix.engine }}
         run: |
+          version="$(docker version --format '{{.Server.Version}}')"
+          echo "$version"
+          if [ "$ENGINE" != preinstalled ] && [ "$version" != "${ENGINE#v}" ]; then
+            echo "::error::Engine ${ENGINE#v} is not active"
+            exit 1
+          fi
           status="$(docker info --format '{{json .DriverStatus}}')"
           echo "$status"
           if [ "$STORE" = containerd ]; then

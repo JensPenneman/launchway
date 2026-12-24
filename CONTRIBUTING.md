@@ -161,8 +161,8 @@ migration that has been merged to `main`; add a new one instead.
   ([ADR 0008](docs/adr/0008-pnpm-turborepo-biome-toolchain.md)).
 - Dependabot opens grouped dependency updates every week. A pull request that
   only Dependabot has changed merges itself once the required checks are green
-  (`.github/workflows/dependabot-auto-merge.yml`). Major updates, Biome, knip
-  and TypeScript wait for a person. A branch that fell behind `main` waits
+  (`.github/workflows/dependabot-auto-merge.yml`). Major updates, Biome, knip,
+  TypeScript and a new pin in that workflow wait for a person. A branch that fell behind `main` waits
   until it is rebased (comment `@dependabot rebase`).
 
 ## Releases

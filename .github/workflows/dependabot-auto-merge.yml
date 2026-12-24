@@ -3,11 +3,13 @@ name: Dependabot auto-merge
 # Turns on GitHub's auto-merge for Dependabot's pull requests, so that one
 # merges once every required check of the ruleset is green.
 #
-# pull_request_target: the workflow and the action it pins come from main, so a
-# pull request cannot change what runs with the writing token. Nothing here
-# may check out or run anything from the pull request.
+# pull_request, not pull_request_target, which GitHub refuses on public
+# repositories by default. So the workflow is read from the pull request:
+# Dependabot can only move the pin of an action in it, and such a pull request
+# is left to a person before the action runs. Nothing here may check out or run
+# anything from the pull request.
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
 
@@ -43,16 +45,23 @@ jobs:
 
       # The action only looks at the first commit, so every commit is checked
       # here: written by Dependabot, committed by it or by GitHub for it, with
-      # a verified signature, and ending at the head this run is about.
+      # a verified signature, and ending at the head this run is about. A pull
+      # request that changes this workflow (a new pin of the action below)
+      # waits for a person, so the new code never gets the writing token.
       - name: Check that nobody else changed the pull request
         id: commits
         if: github.actor == 'dependabot[bot]'
         env:
-          COMMITS_URL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/commits?per_page=100
+          PR_API: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
           COUNT: ${{ github.event.pull_request.commits }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          list=$(gh api --paginate "$COMMITS_URL" --jq '.[] | [.sha,
+          files=$(gh api --paginate "$PR_API/files?per_page=100" --jq '.[].filename')
+          if grep -qx '.github/workflows/dependabot-auto-merge.yml' <<<"$files"; then
+            echo "::notice::Changes the auto-merge workflow: left to a person."
+            exit 0
+          fi
+          list=$(gh api --paginate "$PR_API/commits?per_page=100" --jq '.[] | [.sha,
             (.author.login == "dependabot[bot]"
               and (.committer.login == "dependabot[bot]" or .committer.login == "web-flow")
               and .commit.verification.verified)] | @tsv')

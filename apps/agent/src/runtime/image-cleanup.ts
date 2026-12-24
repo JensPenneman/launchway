@@ -203,14 +203,13 @@ export interface RemovalContext {
 export interface RemovalOptions {
   signal?: AbortSignal;
   budgetMs: number;
-  cap: number;
 }
 
 export interface RemovalResult {
   counts: RemovalCounts;
   /** The record after the phase: what was seen removed or gone is out, everything else stays. */
   entries: RecordEntry[];
-  stoppedBy?: 'time' | 'abort' | 'cap' | undefined;
+  stoppedBy?: 'time' | 'abort' | undefined;
   warnings: string[];
 }
 
@@ -274,9 +273,7 @@ export async function removeRecorded(
     if (outcome === 'removed' || outcome === 'gone') resolved.add(id);
   };
 
-  const todo = plan.slice(0, options.cap);
-  if (todo.length === 0) return finish();
-  if (plan.length > options.cap) stoppedBy = 'cap';
+  if (plan.length === 0) return finish();
 
   try {
     // 1. What exists. Only a listing that answered can make an id gone.
@@ -289,7 +286,7 @@ export async function removeRecorded(
     }
     const existing = new Set(parseIds(listing.stdout));
     const present: PlannedRemoval[] = [];
-    for (const item of todo) {
+    for (const item of plan) {
       if (existing.has(item.imageId)) present.push(item);
       else settle(item.imageId, 'gone');
     }
@@ -321,13 +318,7 @@ export async function removeRecorded(
 
     // 3. One rm per verified id.
     const refused: PlannedRemoval[] = [];
-    let attempts = 0;
     for (const item of verified) {
-      if (attempts >= options.cap) {
-        stoppedBy = 'cap';
-        break;
-      }
-      attempts += 1;
       const result = await tryRun(() =>
         docker(['image', 'rm', '--no-prune', '--', item.imageId], 0),
       );

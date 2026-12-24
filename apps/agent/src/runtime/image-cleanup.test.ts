@@ -215,7 +215,7 @@ const inspectOf = (items: { id: string; deploymentId: string; tags?: number }[])
     })),
   );
 const ls = (...ids: string[]) => ({ stdout: `${ids.join('\n')}\n` });
-const OPTIONS = { budgetMs: 45_000, cap: 25 };
+const OPTIONS = { budgetMs: 45_000 };
 
 function setUp(entries: RecordEntry[], handlers: Record<string, Handler>) {
   const docker = fake(handlers);
@@ -416,7 +416,7 @@ describe('limits', () => {
     const outcome = await removeRecorded(
       { run: docker.run, appId: APP, entries },
       planRemovals(entries, [], 'dep_9', 2),
-      { budgetMs: 45_000, cap: 2 },
+      { budgetMs: 45_000 },
     );
     expect(docker.calls.filter((c) => c.args[1] === 'rm')).toHaveLength(2);
     expect(outcome.counts.removed).toBe(2);

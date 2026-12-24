@@ -515,7 +515,7 @@ class DeploymentRun {
       const result = await removeRecorded(
         { run: this.#imageRunner, appId: app.id, entries: record.entries },
         plan,
-        { signal: this.#cleanupSignal, ...DEPLOY_PHASE },
+        { signal: this.#cleanupSignal, budgetMs: DEPLOY_PHASE.budgetMs },
       );
       await writeRecord(path, result.entries);
       this.#system(

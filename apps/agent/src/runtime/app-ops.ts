@@ -88,7 +88,7 @@ export class AppOps {
       const env = this.#options.env ?? childEnv();
       const run: Runner = (command, args, options) => this.#run(command, args, { ...options, env });
       const result = await removeRecorded({ run, appId: target.appId, entries }, plan, {
-        ...CLOSE_PHASE,
+        budgetMs: CLOSE_PHASE.budgetMs,
         ...(this.#options.signal ? { signal: this.#options.signal } : {}),
       });
       const { counts } = result;

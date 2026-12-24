@@ -209,14 +209,23 @@ const labels = (deploymentId: string) => ({
   'launchway.app': APP,
   'launchway.deployment': deploymentId,
 });
-const inspectOf = (items: { id: string; deploymentId: string; tags?: string[] }[]) =>
+interface FakeImage {
+  id: string;
+  deploymentId: string;
+  tags?: string[];
+  digests?: string[];
+}
+const inspectOf = (items: FakeImage[]) =>
   JSON.stringify(
     items.map((item) => ({
       Id: item.id,
       Config: { Labels: labels(item.deploymentId) },
       RepoTags: item.tags ?? [],
+      RepoDigests: item.digests ?? [],
     })),
   );
+/** The names of a build of two services. */
+const BUILD: ReadonlySet<string> = new Set(['app-web:latest', 'app-worker:latest']);
 const ls = (...ids: string[]) => ({ stdout: `${ids.join('\n')}\n` });
 const OPTIONS = { budgetMs: 45_000 };
 
@@ -407,7 +416,7 @@ describe('removal', () => {
       'container ls': () => ({ stdout: `${'a'.repeat(64)}\n` }),
     });
     await run();
-    await recordBuilt(docker.run, join(dir, 'images.json'), APP, 'dep_1');
+    await recordBuilt(docker.run, join(dir, 'images.json'), APP, 'dep_1', BUILD);
     expect(docker.keys()).toContain('container inspect');
     for (const call of docker.calls) expect(call.options).not.toHaveProperty('onStderrLine');
   });
@@ -426,7 +435,7 @@ describe('recording', () => {
   it('records the names the build gave its images', async () => {
     const docker = built(tagged);
     const path = join(dir, 'images.json');
-    expect(await recordBuilt(docker.run, path, APP, 'dep_1')).toEqual([]);
+    expect(await recordBuilt(docker.run, path, APP, 'dep_1', BUILD)).toEqual([]);
     expect(docker.calls[1]?.args).toEqual(['image', 'inspect', '--', id(1), id(2)]);
     expect(docker.calls[1]?.options.timeoutMs).toBeLessThanOrEqual(RECORD_TIMEOUT_MS);
     expect((await readRecord(path)).entries).toEqual([
@@ -434,18 +443,60 @@ describe('recording', () => {
     ]);
   });
 
-  it('records the ids when the names cannot be read and warns', async () => {
+  it('records nothing when the names cannot be read and warns', async () => {
     const path = join(dir, 'images.json');
     for (const failing of [
       () => ({ code: 1, stdout: '[]' }),
       () => Promise.reject(new Error('no docker')),
     ]) {
-      const warnings = await recordBuilt(built(failing as Handler).run, path, APP, 'dep_1');
-      expect(warnings).toEqual([
-        'the names of 2 recorded images could not be read; each is removed only while it carries no name',
+      const docker = built(failing as Handler);
+      expect(await recordBuilt(docker.run, path, APP, 'dep_1', BUILD)).toEqual([
+        'the names of 2 built images could not be read; not recorded',
       ]);
-      expect((await readRecord(path)).entries).toEqual([entry('dep_1', 1, 2)]);
+      expect(await readdir(dir)).toEqual([]);
     }
+    const silent = fake({ 'image ls': () => ({ code: 1 }) });
+    expect(await recordBuilt(silent.run, path, APP, 'dep_1', BUILD)).toEqual([
+      'the built images could not be recorded (the listing failed)',
+    ]);
+    expect(silent.keys()).toEqual(['image ls']);
+  });
+
+  /** Records a build whose listing and inspect hold exactly `images`. */
+  async function record(images: Omit<FakeImage, 'deploymentId'>[]) {
+    const docker = fake({
+      'image ls': () => ls(...images.map((image) => image.id)),
+      'image inspect': () => ({
+        stdout: inspectOf(images.map((image) => ({ ...image, deploymentId: 'dep_1' }))),
+      }),
+    });
+    const path = join(dir, 'images.json');
+    const warnings = await recordBuilt(docker.run, path, APP, 'dep_1', BUILD);
+    return { warnings, entries: (await readRecord(path)).entries };
+  }
+
+  const foreign = (n: number) =>
+    `${n} images carry this deployment's labels but none of the names its build gives; not recorded`;
+
+  it('records only ids that carry a name the build gives, and only those names', async () => {
+    const outcome = await record([
+      { id: id(1), tags: ['app-web:latest', 'other/keep:1'] },
+      { id: id(2), tags: ['other/commit:1'] },
+      { id: id(3) },
+    ]);
+    expect(outcome.entries).toEqual([{ ...entry('dep_1', 1), names: ['app-web:latest'] }]);
+    expect(outcome.warnings).toEqual([foreign(2)]);
+  });
+
+  it('is quiet about an id its entry already holds', async () => {
+    const path = join(dir, 'images.json');
+    await writeRecord(path, [entry('dep_1', 1, 2)]);
+    const docker = built(() => ({
+      code: 1,
+      stdout: inspectOf([{ id: id(1), deploymentId: 'dep_1' }]),
+    }));
+    expect(await recordBuilt(docker.run, path, APP, 'dep_1', BUILD)).toEqual([]);
+    expect((await readRecord(path)).entries).toEqual([entry('dep_1', 1, 2)]);
   });
 
   it('keeps at most 50 names per deployment and warns once', () => {

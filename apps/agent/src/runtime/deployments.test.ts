@@ -685,6 +685,81 @@ function imageDaemon(fake: FakeDocker, images: Map<string, Record<string, string
 const imageCalls = (fake: FakeDocker, sub: string) =>
   fake.calls.filter((c) => c.args[0] === 'image' && c.args[1] === sub);
 
+/** The name Compose gives the web build of `builtConfig`. */
+const WEB_NAME = 'launchway-trail-web:latest';
+const builtConfig = () =>
+  ok(defaultConfig({ web: { build: { context: '.' }, networks: { default: null } } }));
+
+/** A project whose web service is built, and an `image` handler that lists and names `ids`. */
+function builds(fake: FakeDocker, ids: string[], stdout = listing(...ids)) {
+  fake.on.config = builtConfig;
+  fake.on.image = (call) =>
+    call.args[1] === 'inspect'
+      ? {
+          stdout: JSON.stringify(
+            ids.map((id) => ({ Id: id, Config: { Labels: {} }, RepoTags: [WEB_NAME] })),
+          ),
+        }
+      : { stdout };
+}
+
+interface EngineImage {
+  labels: Record<string, string>;
+  tags: string[];
+}
+
+/** A daemon that keeps images across deployments: builds name them, `rm` removes them. */
+function statefulEngine(fake: FakeDocker) {
+  const images = new Map<string, EngineImage>();
+  fake.on.config = builtConfig;
+  fake.on.image = (call) => {
+    const [, sub] = call.args;
+    if (sub === 'ls') {
+      const wanted = call.args
+        .filter((arg) => arg.startsWith('label='))
+        .map((arg) => arg.slice('label='.length).split('='));
+      const matching = [...images].filter(([, image]) =>
+        wanted.every(([key, value]) => image.labels[key as string] === value),
+      );
+      return { stdout: listing(...matching.map(([id]) => id)) };
+    }
+    if (sub === 'inspect') {
+      const ids = call.args.slice(call.args.indexOf('--') + 1);
+      return {
+        stdout: JSON.stringify(
+          ids.flatMap((id) => {
+            const image = images.get(id);
+            return image
+              ? [{ Id: id, Config: { Labels: image.labels }, RepoTags: image.tags }]
+              : [];
+          }),
+        ),
+      };
+    }
+    if (sub === 'rm') images.delete(call.args.at(-1) as string);
+    return {};
+  };
+  const labelsOf = (appId: string, deploymentId: string) => ({
+    'launchway.app': appId,
+    'launchway.deployment': deploymentId,
+  });
+  /** What a build does: the build's name moves to `id`; a cached rebuild keeps the other names. */
+  const build = (job: DeployPayload, id: string) => {
+    fake.on.build = () => {
+      for (const image of images.values()) {
+        image.tags = image.tags.filter((tag) => tag !== WEB_NAME);
+      }
+      const tags = images.get(id)?.tags ?? [];
+      images.set(id, {
+        labels: labelsOf(job.app.id, job.deploymentId),
+        tags: [WEB_NAME, ...tags],
+      });
+      return {};
+    };
+  };
+  return { images, build, labelsOf };
+}
+
 describe('DeploymentManager images', () => {
   const retention = (keepDeploymentIds: string[] = []) => ({ keep: 2, keepDeploymentIds });
   const recordOf = async (appId: string) =>
@@ -705,7 +780,11 @@ describe('DeploymentManager images', () => {
 
   it('records after every build, without retention too', async () => {
     const fake = fakeDocker();
-    fake.on.image = () => ({ stdout: listing(imageId('a'), imageId('a'), imageId('b'), 'junk') });
+    builds(
+      fake,
+      [imageId('a'), imageId('b')],
+      listing(imageId('a'), imageId('a'), imageId('b'), 'junk'),
+    );
     const job = payload();
     manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
@@ -726,7 +805,11 @@ describe('DeploymentManager images', () => {
       fake.calls.findIndex((c) => c.args.includes('build')),
     );
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('a'), imageId('b')], names: [] },
+      {
+        deploymentId: job.deploymentId,
+        imageIds: [imageId('a'), imageId('b')],
+        names: [WEB_NAME],
+      },
     ]);
     expect(results()[0]?.payload.outcome).toBe('succeeded');
   });
@@ -734,14 +817,14 @@ describe('DeploymentManager images', () => {
   it('records the images of a build that failed', async () => {
     const fake = fakeDocker();
     fake.on.build = () => ({ code: 1 });
-    fake.on.image = () => ({ stdout: listing(imageId('c')) });
+    builds(fake, [imageId('c')]);
     const job = payload();
     manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
     await settled(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('failed');
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('c')], names: [] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('c')], names: [WEB_NAME] },
     ]);
   });
 
@@ -1071,7 +1154,7 @@ describe('DeploymentManager images', () => {
   it('stop after a successful build still records its images', async () => {
     const fake = fakeDocker();
     fake.on.up = blockUntilAborted;
-    fake.on.image = () => ({ stdout: listing(imageId('a')) });
+    builds(fake, [imageId('a')]);
     const deployments = manager(fake);
     const job = payload();
     deployments.deploy('req-1', job);
@@ -1081,14 +1164,14 @@ describe('DeploymentManager images', () => {
     await deployments.cancelApp(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('cancelled');
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [WEB_NAME] },
     ]);
   });
 
   it('stop during the build still records its images', async () => {
     const fake = fakeDocker();
     fake.on.build = blockUntilAborted;
-    fake.on.image = () => ({ stdout: listing(imageId('a')) });
+    builds(fake, [imageId('a')]);
     const deployments = manager(fake);
     const job = payload();
     deployments.deploy('req-1', job);
@@ -1098,7 +1181,7 @@ describe('DeploymentManager images', () => {
     await deployments.cancelApp(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('cancelled');
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [WEB_NAME] },
     ]);
   });
 
@@ -1159,6 +1242,76 @@ describe('DeploymentManager images', () => {
     await waitFor(() => results().length === 2);
     await settled(app.id);
     expect(results().map((m) => m.id)).toEqual(['req-1', 'req-2']);
+  });
+
+  const warningLines = () => logLines().filter((line) => line.startsWith('image cleanup warning:'));
+
+  /**
+   * A deployment whose first attempt fails at the pull, `between` the attempts, and the second
+   * attempt under the same id; then a later deployment at keep 1.
+   */
+  async function retried(
+    between: (engine: ReturnType<typeof statefulEngine>, job: DeployPayload) => void,
+  ) {
+    const fake = fakeDocker();
+    const engine = statefulEngine(fake);
+    const deployments = manager(fake);
+    const app = newApp();
+    const first = payload({ app });
+    engine.build(first, imageId('a'));
+    fake.on.pull = () => ({ code: 1 });
+    deployments.deploy('req-1', first);
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    expect(results()[0]?.payload.outcome).toBe('failed');
+    between(engine, first);
+    delete fake.on.pull;
+    deployments.deploy('req-2', first);
+    await waitFor(() => results().length === 2);
+    await settled(app.id);
+    const warnedByAttempts = warningLines();
+    const later = payload({
+      app,
+      retention: { keep: 1, keepDeploymentIds: [first.deploymentId] },
+    });
+    engine.build(later, imageId('b'));
+    deployments.deploy('req-3', later);
+    await waitFor(() => results().length === 3);
+    await settled(app.id);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['failed', 'succeeded', 'succeeded']);
+    const removed = imageCalls(fake, 'rm').map((call) => call.args.at(-1));
+    return { engine, app, first, removed, warnedByAttempts };
+  }
+
+  it('a name given between two attempts of a deployment keeps its image', async () => {
+    const { engine, app, first, removed } = await retried(({ images }) => {
+      images.get(imageId('a'))?.tags.push('operator/keep:1');
+    });
+    expect(removed).toEqual([]);
+    expect(engine.images.has(imageId('a'))).toBe(true);
+    expect((await recordOf(app.id))[0]).toEqual({
+      deploymentId: first.deploymentId,
+      imageIds: [imageId('a')],
+      names: [WEB_NAME],
+    });
+    expect(warningLines()).toHaveLength(1);
+  });
+
+  it('an image committed between two attempts is never recorded or removed', async () => {
+    const commits = [imageId('c'), imageId('d')];
+    const { engine, app, removed, warnedByAttempts } = await retried(
+      ({ images, labelsOf }, job) => {
+        const labels = labelsOf(job.app.id, job.deploymentId);
+        images.set(imageId('c'), { labels, tags: ['operator/commit:1'] });
+        images.set(imageId('d'), { labels, tags: [] });
+      },
+    );
+    expect(removed).toEqual([imageId('a')]);
+    for (const id of commits) expect(engine.images.has(id)).toBe(true);
+    expect((await recordOf(app.id)).flatMap((entry) => entry.imageIds)).toEqual([imageId('b')]);
+    expect(warnedByAttempts).toEqual([
+      "image cleanup warning: 2 images carry this deployment's labels but none of the names its build gives; not recorded",
+    ]);
   });
 });
 

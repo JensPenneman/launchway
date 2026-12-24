@@ -9,9 +9,9 @@ import type { Runner, RunResult } from './exec.js';
  * The record of the images an app's builds produced, and the removal of the recorded ones.
  *
  * The record is one JSON file per agent app id. Only ids that the agent recorded right after a
- * build of that app are ever removed; removal goes by id, one per call, never forced, and looks at
- * every id again first: an id is removed only while every name it carries is one its build gave it.
- * A failure here is reported to the caller as a warning, never thrown.
+ * build of that app, under a name that build gives, are ever removed; removal goes by id, one per
+ * call, never forced, and looks at every id again first: an id is removed only while every name it
+ * carries is one its build gave it. A failure here is reported to the caller as a warning, never thrown.
  */
 
 export const MAX_RECORD_ENTRIES = 100;
@@ -165,43 +165,80 @@ export function parseIds(stdout: string): string[] {
   return [...new Set(ids)];
 }
 
+/** The ids this deployment's labels are on; undefined when the listing did not answer in time. */
+async function listBuilt(
+  run: Runner,
+  appId: string,
+  deploymentId: string,
+): Promise<string[] | undefined> {
+  const result = await tryRun(() =>
+    run('docker', recordArgs(appId, deploymentId), {
+      timeoutMs: RECORD_TIMEOUT_MS,
+      captureStdoutBytes: LISTING_BYTES,
+    }),
+  );
+  if (result?.code !== 0 || result.timedOut) return undefined;
+  return parseIds(result.stdout);
+}
+
 /**
- * Records the images a deployment's build produced and the names it gave them: lists the ids,
- * inspects them for their names (both calls within one deadline, independent of the job's signal)
- * and merges them into the app's record. The ids are recorded also when the names cannot be read.
- * Never throws; returns the warnings.
+ * Records the images a deployment's build produced: lists the ids that carry its labels, inspects
+ * them (both calls within one deadline, independent of the job's signal) and merges those of this
+ * build into the app's record. An image is of this build when it carries a name the build gives
+ * (`buildNames`), and only those names are recorded. Never throws; returns the warnings.
  */
 export async function recordBuilt(
   run: Runner,
   path: string,
   appId: string,
   deploymentId: string,
+  buildNames: ReadonlySet<string>,
 ): Promise<string[]> {
   const deadline = Date.now() + RECORD_TIMEOUT_MS;
   try {
-    const result = await run('docker', recordArgs(appId, deploymentId), {
-      timeoutMs: RECORD_TIMEOUT_MS,
-      captureStdoutBytes: LISTING_BYTES,
-    });
-    if (result.code !== 0 || result.timedOut) {
-      throw new Error(result.timedOut ? 'the listing timed out' : `exit ${result.code}`);
-    }
-    const ids = parseIds(result.stdout);
+    const ids = await listBuilt(run, appId, deploymentId);
+    if (ids === undefined) return ['the built images could not be recorded (the listing failed)'];
     if (ids.length === 0) return [];
     const found = await readBuilt(run, ids, deadline - Date.now());
-    const unread = ids.filter((id) => !found.has(id)).length;
-    const names = ids.flatMap((id) => found.get(id)?.tags ?? []);
     const record = await readRecord(path);
-    const next = appendBuilt(record.entries, deploymentId, ids, names);
-    await writeRecord(path, next.entries);
+    const held = new Set(
+      record.entries.find((entry) => entry.deploymentId === deploymentId)?.imageIds,
+    );
+    const recorded: string[] = [];
+    const names: string[] = [];
+    let unread = 0;
+    let foreign = 0;
+    for (const id of ids) {
+      const image = found.get(id);
+      if (!image) {
+        if (!held.has(id)) unread += 1;
+        continue;
+      }
+      const given = image.tags.filter((tag) => buildNames.has(tag));
+      if (given.length > 0) {
+        recorded.push(id);
+        names.push(...given);
+      } else if (!held.has(id)) {
+        foreign += 1;
+      }
+    }
+    let added: string[] = [];
+    if (recorded.length > 0) {
+      const next = appendBuilt(record.entries, deploymentId, recorded, names);
+      await writeRecord(path, next.entries);
+      added = next.warnings;
+    }
     return [
       ...(record.problem ? [record.problem] : []),
       ...(unread > 0
+        ? [`the names of ${unread} built images could not be read; not recorded`]
+        : []),
+      ...(foreign > 0
         ? [
-            `the names of ${unread} recorded images could not be read; each is removed only while it carries no name`,
+            `${foreign} images carry this deployment's labels but none of the names its build gives; not recorded`,
           ]
         : []),
-      ...next.warnings,
+      ...added,
     ];
   } catch (error) {
     return [`the built images could not be recorded (${errorText(error)})`];
@@ -298,6 +335,8 @@ type Outcome = 'removed' | 'inUse' | 'gone' | 'stillTagged' | 'unknown';
 interface Inspected {
   labels: Record<string, string>;
   tags: string[];
+  /** The digest references (`RepoDigests`). */
+  digests: string[];
 }
 
 class Stop extends Error {
@@ -525,7 +564,12 @@ function parseInspect(stdout: string): Map<string, Inspected> {
   if (!Array.isArray(json)) return found;
   for (const item of json) {
     if (typeof item !== 'object' || item === null) continue;
-    const { Id: id, Config: config, RepoTags: tags } = item as Record<string, unknown>;
+    const {
+      Id: id,
+      Config: config,
+      RepoTags: tags,
+      RepoDigests: digests,
+    } = item as Record<string, unknown>;
     if (typeof id !== 'string') continue;
     const rawLabels = (config as { Labels?: unknown } | null | undefined)?.Labels;
     const labels: Record<string, string> = {};
@@ -534,12 +578,15 @@ function parseInspect(stdout: string): Map<string, Inspected> {
         if (typeof value === 'string') labels[key] = value;
       }
     }
-    const names = Array.isArray(tags)
-      ? tags.filter((tag): tag is string => typeof tag === 'string')
-      : [];
-    found.set(id, { labels, tags: names });
+    found.set(id, { labels, tags: strings(tags), digests: strings(digests) });
   }
   return found;
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
 }
 
 function shortId(id: string): string {

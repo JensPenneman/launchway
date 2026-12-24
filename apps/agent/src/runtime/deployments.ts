@@ -37,6 +37,7 @@ import {
   warningLine,
   writeRecord,
 } from './image-cleanup.js';
+import { buildNames } from './image-names.js';
 import { Batcher, MAX_LINE_LENGTH, Tail } from './lines.js';
 import type { Send } from './outbox.js';
 import { IMAGE_RETRY_DELAYS_MS, isTransientImageError, withRetries } from './retry.js';
@@ -720,6 +721,7 @@ class DeploymentRun {
       for (const violation of policy.violations) this.#system(`policy: ${violation}`);
       throw new PolicyError(`Compose policy violation: ${policy.violations.join('; ')}`);
     }
+    const names = buildNames(config, project);
     for (const mount of policy.trustedMounts) this.#system(`trusted mount: ${mount}`);
     for (const port of policy.ports) {
       this.#system(
@@ -755,6 +757,7 @@ class DeploymentRun {
             workspace.imageRecordPath(payload.app.id),
             payload.app.id,
             payload.deploymentId,
+            names,
           ),
         );
       }

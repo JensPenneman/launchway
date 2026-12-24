@@ -441,6 +441,8 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
     let r1: string;
     let sideId: string;
     let ids: string[] = [];
+    /** The labels of the first deployment's images, read before the third deployment removes them. */
+    let firstLabels: Record<string, string>[] = [];
     let first: Deployed;
     let afterFirst: { deploymentId: string; imageIds: string[] }[];
     let afterThird: { deploymentId: string; imageIds: string[] }[];
@@ -461,6 +463,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       });
       afterFirst = await readEntries(agent, app());
       ids = [...idsOf(afterFirst, firstId)];
+      firstLabels = await Promise.all(ids.map(imageLabels));
       second = await deploy(agent, app(), { retention: retentionFor(2, [first.deploymentId]) });
       third = await deploy(agent, app(), {
         retention: retentionFor(2, [second.deploymentId, first.deploymentId]),
@@ -471,8 +474,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
     it('records only the images its own build made', async () => {
       expect(ids).toHaveLength(2);
       const services: string[] = [];
-      for (const id of ids) {
-        const labels = await imageLabels(id);
+      for (const labels of firstLabels) {
         expect(labels['launchway.app']).toBe(app().id);
         expect(labels['launchway.deployment']).toBe(first.deploymentId);
         services.push(labels['launchway.service'] ?? '');
@@ -483,8 +485,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
     });
 
     it("the override's build labels win over the repository's, short and list form", async () => {
-      for (const id of ids) {
-        const labels = await imageLabels(id);
+      for (const labels of firstLabels) {
         expect(labels['launchway.deployment']).toBe(first.deploymentId);
         expect(labels['launchway.deployment']).not.toBe(repositoryDeploymentLabel);
       }
@@ -616,19 +617,19 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       async () => {
         const { state, agent, app, before } = await holdAfterSecondDeployment();
         expect(before).toHaveLength(2);
-        const started = Date.now();
         agent.request({
           id: 'stop-held',
           type: 'stop',
           payload: { appId: app.id, slug: app.slug },
         });
+        // The Stop reaches the held step at once; the compose stop after it takes as long as the
+        // containers need (the request's own 60 s shutdown timeout), so its reply gets longer.
+        await waitFor(() => state.aborted || undefined, 20_000);
         await waitFor(
           () => repliesTo(agent, 'stop-held').find((m) => m.type === 'app.status'),
-          20_000,
+          180_000,
         );
-        expect(Date.now() - started).toBeLessThan(20_000);
         expect(await runningContainers(app)).toBe('');
-        expect(state.aborted).toBe(true);
         const kept = (await readEntries(agent, app)).flatMap((e) => e.imageIds);
         for (const id of before) expect(kept).toContain(id);
       },

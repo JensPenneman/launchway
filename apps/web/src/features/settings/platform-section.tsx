@@ -39,6 +39,7 @@ import { fieldError } from '@/lib/form';
 import { formatRelative } from '@/lib/format';
 import { CheckLimitsCard } from './checks-section';
 import { PreviewSettingsCard } from './previews-section';
+import { ImageRetentionCard } from './retention-section';
 
 /** Text settings; empty means "not set" (null in the API). */
 const OPTIONAL_FIELDS = {
@@ -115,6 +116,7 @@ export function PlatformSection() {
       <PlatformFormCard settings={settings.data} />
       <PreviewSettingsCard settings={settings.data} />
       <CheckLimitsCard settings={settings.data} />
+      <ImageRetentionCard settings={settings.data} />
     </div>
   );
 }

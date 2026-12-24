@@ -93,16 +93,25 @@ const blockUntilAborted = (call: Call): Promise<Partial<RunResult>> =>
 
 let root: string;
 let messages: AgentToServerMessage[];
+let managers: DeploymentManager[];
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'launchway-deploy-'));
   messages = [];
+  managers = [];
 });
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+/**
+ * Resolves when the app's queue is idle: its deployment and the cleanup after it have ended.
+ * It aborts nothing, so the order of events in a case is the case's own.
+ */
+const settled = (appId: string) =>
+  Promise.all(managers.map((m) => m.exclusive(appId, async () => undefined)));
+
 function manager(fake: FakeDocker, maxConcurrentBuilds = 2, log = logger) {
-  return new DeploymentManager({
+  const created = new DeploymentManager({
     logger: log,
     send: (message) => messages.push(message),
     workspace: new Workspace(root),
@@ -111,6 +120,8 @@ function manager(fake: FakeDocker, maxConcurrentBuilds = 2, log = logger) {
     maxConcurrentBuilds,
     imageRetryDelaysMs: [0, 0, 0],
   });
+  managers.push(created);
+  return created;
 }
 
 function payload(overrides: Partial<DeployPayload> = {}): DeployPayload {
@@ -695,6 +706,7 @@ describe('DeploymentManager images', () => {
     const job = payload();
     manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
+    await settled(job.app.id);
     const [call] = imageCalls(fake, 'ls');
     expect(call?.args).toEqual([
       'image',
@@ -723,6 +735,7 @@ describe('DeploymentManager images', () => {
     const job = payload();
     manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
+    await settled(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('failed');
     expect(await recordOf(job.app.id)).toEqual([
       { deploymentId: job.deploymentId, imageIds: [imageId('c')] },
@@ -737,6 +750,7 @@ describe('DeploymentManager images', () => {
     const job = payload();
     manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
+    await settled(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('succeeded');
     expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
     expect(await recordOf(job.app.id)).toEqual([]);
@@ -748,6 +762,7 @@ describe('DeploymentManager images', () => {
     const { log, warnings } = warningLogger();
     manager(fake, 2, log).deploy('req-1', job);
     await waitFor(() => results().length === 1);
+    await settled(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('succeeded');
     expect(
       logLines().filter((line) => line.startsWith('image cleanup skipped: the retention part')),
@@ -771,6 +786,7 @@ describe('DeploymentManager images', () => {
     const job = payload({ app, retention: retention([kept]) });
     manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
+    await settled(app.id);
     const rm = imageCalls(fake, 'rm');
     expect(rm.map((c) => c.args)).toEqual([['image', 'rm', '--no-prune', '--', imageId('d')]]);
     expect(fake.calls.indexOf(rm[0] as Call)).toBeLessThan(
@@ -787,8 +803,10 @@ describe('DeploymentManager images', () => {
 
   it('makes no docker call before the build when the record has nothing to plan', async () => {
     const fake = fakeDocker();
-    manager(fake).deploy('req-1', payload({ retention: retention() }));
+    const job = payload({ retention: retention() });
+    manager(fake).deploy('req-1', job);
     await waitFor(() => results().length === 1);
+    await settled(job.app.id);
     const build = fake.calls.findIndex((c) => c.args.includes('build'));
     expect(
       fake.calls.slice(0, build).filter((c) => c.args[0] === 'image' || c.args[0] === 'container'),
@@ -806,6 +824,7 @@ describe('DeploymentManager images', () => {
     };
     manager(fake).deploy('req-1', payload({ app, retention: retention() }));
     await waitFor(() => results().length === 1);
+    await settled(app.id);
     expect(results()[0]?.payload.outcome).toBe('succeeded');
     expect(imageCalls(fake, 'rm')).toEqual([]);
     expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('f')] }]);
@@ -860,7 +879,7 @@ describe('DeploymentManager images', () => {
     const deployments = manager(fake);
     deployments.deploy('req-1', job);
     await waitFor(() => results().length === 1);
-    await deployments.cancelApp(app.id);
+    await settled(app.id);
     expect(imageCalls(fake, 'rm').map((call) => call.args.at(-1))).toEqual([imageId('1')]);
     expect([...images.keys()]).toEqual([imageId('2'), imageId('3')]);
     expect((await recordOf(app.id)).map((entry) => entry.deploymentId)).toEqual([c, d]);
@@ -886,7 +905,7 @@ describe('DeploymentManager images', () => {
         deployments.cancel(job.deploymentId);
       }
       await waitFor(() => results().length === 1);
-      await deployments.cancelApp(app.id);
+      await settled(app.id);
       expect(results()[0]?.payload.outcome).toBe(how);
       expect(imageCalls(fake, 'rm')).toEqual([]);
       expect(infoLines()).toEqual([]);
@@ -904,7 +923,7 @@ describe('DeploymentManager images', () => {
     const deployments = manager(fake);
     deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
     await waitFor(() => results().length === 1);
-    await deployments.cancelApp(app.id);
+    await settled(app.id);
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
     expect(imageCalls(fake, 'rm')).toHaveLength(1);
     expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
@@ -923,7 +942,10 @@ describe('DeploymentManager images', () => {
     const deployments = manager(fake);
     deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
     await waitFor(() => results().length === 1);
-    await deployments.cancelApp(app.id);
+    await settled(app.id);
+    // The after phase was reached: its listing is the only one that asks for all images.
+    expect(imageCalls(fake, 'ls').filter((c) => c.args.includes('--all'))).toHaveLength(1);
+    expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
     expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
   });
@@ -934,7 +956,7 @@ describe('DeploymentManager images', () => {
     const job = payload({ retention: retention() });
     deployments.deploy('req-1', job);
     await waitFor(() => results().length === 1);
-    await deployments.cancelApp(job.app.id);
+    await settled(job.app.id);
     expect(infoLines()).toHaveLength(1);
     expect(infoLines()[0]).toContain('removed 0 of older deployments');
   });
@@ -1035,7 +1057,7 @@ describe('DeploymentManager images', () => {
     const deployments = manager(fake);
     deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
     await waitFor(() => results().length === 1);
-    await deployments.cancelApp(app.id);
+    await settled(app.id);
     expect(imageCalls(fake, 'rm')).toHaveLength(1);
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
     expect(
@@ -1048,7 +1070,7 @@ describe('DeploymentManager images', () => {
     const deployments = manager(fake);
     deployments.deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [old] } }));
     await waitFor(() => results().length === 1);
-    await deployments.cancelApp(app.id);
+    await settled(app.id);
     expect(imageCalls(fake, 'rm')).toHaveLength(1);
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
     expect(
@@ -1066,6 +1088,7 @@ describe('DeploymentManager images', () => {
     expect(fake.calls.filter((c) => c.command === 'git' && c.args[0] === 'clone')).toHaveLength(1);
     release();
     await waitFor(() => results().length === 2);
+    await settled(app.id);
     expect(results().map((m) => m.id)).toEqual(['req-1', 'req-2']);
   });
 });

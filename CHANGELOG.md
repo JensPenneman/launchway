@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/JensPenneman/launchway/compare/v0.9.2...v0.10.0) (2026-12-24)
+
+
+### Features
+
+* remove the recorded images of older deployments ([#76](https://github.com/JensPenneman/launchway/issues/76)) ([52c3908](https://github.com/JensPenneman/launchway/commit/52c390803e9af2860f8e479e481827677ed6b077))
+
 ## [0.9.2](https://github.com/JensPenneman/launchway/compare/v0.9.1...v0.9.2) (2026-12-10)
 
 

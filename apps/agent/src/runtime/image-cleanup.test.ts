@@ -272,6 +272,22 @@ describe('removal', () => {
     }
   });
 
+  it("never removes an image the listing shows with the app's label when it is not planned", async () => {
+    const { docker, run } = setUp([entry('dep_1', 1)], {
+      'image ls': () => ls(id(1), id(9)),
+      'image inspect': () => ({
+        stdout: inspectOf([
+          { id: id(1), deploymentId: 'dep_1' },
+          { id: id(9), deploymentId: 'dep_1' },
+        ]),
+      }),
+    });
+    const outcome = await run();
+    const removed = docker.calls.filter((c) => c.args[1] === 'rm').map((c) => c.args.at(-1));
+    expect(removed).toEqual([id(1)]);
+    expect(outcome.entries).toEqual([]);
+  });
+
   it('inspects all present ids in one call', async () => {
     const { docker, run } = setUp([entry('dep_1', 1, 2), entry('dep_2', 3)], {
       'image ls': () => ls(id(1), id(3)),
@@ -390,6 +406,25 @@ describe('refusals', () => {
     const { run } = setUp(
       [entry('dep_1', 1)],
       refusing({ 'image ls': secondListing(false), 'container ls': () => ({ code: 1 }) }),
+    );
+    const outcome = await run();
+    expect(outcome.counts).toMatchObject({ unknown: 1, gone: 0 });
+    expect(outcome.warnings).toHaveLength(1);
+    expect(outcome.entries).toEqual([entry('dep_1', 1)]);
+  });
+
+  it('a second listing that fails leaves the refused id unknown and in the record', async () => {
+    let n = 0;
+    const { run } = setUp(
+      [entry('dep_1', 1)],
+      refusing({
+        // The first listing answers; the second exits 1 with nothing, which must not read as gone.
+        'image ls': () => {
+          n += 1;
+          return n === 1 ? ls(id(1)) : { code: 1 };
+        },
+        'container ls': () => ({ stdout: '' }),
+      }),
     );
     const outcome = await run();
     expect(outcome.counts).toMatchObject({ unknown: 1, gone: 0 });

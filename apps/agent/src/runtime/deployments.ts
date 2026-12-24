@@ -515,8 +515,11 @@ class DeploymentRun {
         { signal: this.#cleanupSignal, budgetMs: DEPLOY_PHASE.budgetMs },
       );
       if (plan.length > 0) await writeRecord(path, result.entries);
-      const recorded = record.entries.find((e) => e.deploymentId === deploymentId)?.imageIds.length;
-      this.#system(summaryLine({ recorded: recorded ?? 0, result, keeping: keepIds.length + 1 }));
+      const recorded =
+        when === 'before the build'
+          ? undefined
+          : (record.entries.find((e) => e.deploymentId === deploymentId)?.imageIds.length ?? 0);
+      this.#system(summaryLine({ recorded, result, keeping: keepIds.length + 1 }));
       this.#warn([...(record.problem ? [record.problem] : []), ...result.warnings]);
     } catch (error) {
       this.#log.warn({ err: error }, `image cleanup ${when} failed`);

@@ -797,9 +797,7 @@ describe('DeploymentManager images', () => {
     expect(await recordOf(app.id)).toEqual([{ deploymentId: kept, imageIds: [imageId('e')] }]);
     const lines = logLines();
     const beforeBuild = lines.slice(0, lines.indexOf('#1 building'));
-    expect(beforeBuild.filter((line) => line.startsWith('image cleanup: recorded'))).toHaveLength(
-      1,
-    );
+    expect(beforeBuild.filter((line) => line.startsWith('image cleanup: removed'))).toHaveLength(1);
   });
 
   it('makes no docker call before the build when the record has nothing to plan', async () => {
@@ -868,7 +866,7 @@ describe('DeploymentManager images', () => {
     return images;
   }
 
-  const infoLines = () => logLines().filter((line) => line.startsWith('image cleanup: recorded'));
+  const infoLines = () => logLines().filter((line) => line.startsWith('image cleanup: '));
   const newApp = () => ({ id: generateId('app'), slug: 'trail' });
 
   it('after success keeps the current deployment and the newest keep-1 listed ones', async () => {

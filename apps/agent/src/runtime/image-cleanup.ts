@@ -246,7 +246,6 @@ export interface RemovalResult {
 type Outcome = 'removed' | 'inUse' | 'gone' | 'stillTagged' | 'unknown';
 
 interface Inspected {
-  id: string;
   labels: Record<string, string>;
   tags: number;
 }
@@ -463,7 +462,7 @@ function parseInspect(stdout: string): Map<string, Inspected> {
         if (typeof value === 'string') labels[key] = value;
       }
     }
-    found.set(id, { id, labels, tags: Array.isArray(tags) ? tags.length : 0 });
+    found.set(id, { labels, tags: Array.isArray(tags) ? tags.length : 0 });
   }
   return found;
 }
@@ -482,14 +481,19 @@ function plural(count: number, word: string): string {
 
 /** The one info line after a phase. */
 export function summaryLine(args: {
-  recorded: number;
+  /** The images recorded for this deployment; absent before the build, when none is recorded yet. */
+  recorded?: number | undefined;
   result: RemovalResult;
   keeping: number;
 }): string {
   const { counts } = args.result;
   const detail = `${counts.inUse} in use, ${counts.gone} gone, ${counts.stillTagged} still tagged, ${counts.unknown} unknown`;
   const stop = args.result.stoppedBy === 'time' ? '; stopped at the time limit' : '';
-  return `image cleanup: recorded ${plural(args.recorded, 'image')} of this deployment; removed ${counts.removed} of older deployments (${detail}); keeping ${plural(args.keeping, 'deployment')}${stop}`;
+  const recorded =
+    args.recorded === undefined
+      ? ''
+      : `recorded ${plural(args.recorded, 'image')} of this deployment; `;
+  return `image cleanup: ${recorded}removed ${counts.removed} of older deployments (${detail}); keeping ${plural(args.keeping, 'deployment')}${stop}`;
 }
 
 /** At most one warning line per phase; undefined when there was nothing to warn about. */

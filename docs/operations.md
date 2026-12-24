@@ -995,7 +995,10 @@ one has yet to succeed; removing the older images first makes room for the new
 build.
 
 **Image stores.** On the classic image store an older build stays on disk as an
-unnamed image until Launchway removes it. On the containerd image store the
+unnamed image until Launchway removes it. When two services of an app build
+under the same image name, the build that loses the name is left in place as
+an unnamed image; the agent's log warns about it. Giving each service its own
+image name avoids this. On the containerd image store the
 engine may remove an older build by itself as soon as a newer build takes its
 name, even while a container still runs from it; Launchway then finds it gone.
 Images named per deployment (for example with `${LAUNCHWAY_DEPLOYMENT_ID}` in

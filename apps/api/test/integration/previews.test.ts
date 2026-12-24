@@ -439,6 +439,31 @@ describe('pull request previews against PostgreSQL', () => {
     ).toHaveLength(1);
   });
 
+  it('closing a preview asks each node to remove its images', async () => {
+    const opened = await api.request(
+      '/api/v1/webhooks/github',
+      webhook('pull_request', pullRequest('opened', 31, sha('prv-31a'))),
+    );
+    expect(opened.status).toBe(204);
+    const row = await previewOf(31);
+    if (!row) throw new Error('preview 31 was not opened');
+
+    const closed = await api.request(
+      '/api/v1/webhooks/github',
+      webhook('pull_request', pullRequest('closed', 31, sha('prv-31c'))),
+    );
+    expect(closed.status).toBe(204);
+    expect(agents.imageRemovals).toContainEqual({
+      nodeId,
+      app: { id: previewAgentAppId(row.id), slug: `${slug}-pr-31` },
+    });
+    // Frees the queued deployment of the preview, as the agent would report it.
+    await db
+      .update(deployments)
+      .set({ status: 'cancelled', finishedAt: new Date() })
+      .where(and(eq(deployments.previewId, row.id), eq(deployments.status, 'queued')));
+  });
+
   it('skips bot pull requests and follows a required label', async () => {
     const hook = async (payload: unknown) =>
       (await api.request('/api/v1/webhooks/github', webhook('pull_request', payload))).status;

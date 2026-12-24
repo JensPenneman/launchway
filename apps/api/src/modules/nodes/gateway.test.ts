@@ -415,6 +415,28 @@ describe('agent gateway over a real WebSocket', () => {
     );
   });
 
+  it('remove sends removeImages only when asked', async () => {
+    await setup();
+    const { node, agent } = await joined();
+
+    const plain = gateway.removeApp(node.id, app, true);
+    const plainRequest = await agent.next('remove');
+    expect(plainRequest.payload).not.toHaveProperty('removeImages');
+    agent.send('app.status', { appId: app.id, services: [] }, plainRequest.id);
+    await expect(plain).resolves.toBeUndefined();
+
+    const withImages = gateway.removeApp(node.id, app, true, { removeImages: true });
+    const imagesRequest = await agent.next('remove');
+    expect(imagesRequest.payload).toEqual({
+      appId: app.id,
+      slug: app.slug,
+      removeVolumes: true,
+      removeImages: true,
+    });
+    agent.send('app.status', { appId: app.id, services: [] }, imagesRequest.id);
+    await expect(withImages).resolves.toBeUndefined();
+  });
+
   it('resolves a cancel when the deployment result arrives', async () => {
     await setup();
     const { node, agent } = await joined();

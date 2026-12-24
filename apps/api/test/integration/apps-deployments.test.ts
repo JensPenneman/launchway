@@ -589,6 +589,21 @@ describe('apps and deployments against PostgreSQL', () => {
     });
   });
 
+  it('deleting an app does not ask for image removal', async () => {
+    const node = await insertNode('192.168.1.44');
+    gateway.connect(node);
+    const app = await createTestApp(node);
+    expect(
+      (await api.request(`/api/v1/apps/${app.id}?removeVolumes=true`, json('DELETE'))).status,
+    ).toBe(204);
+    expect(gateway.removed).toContainEqual({
+      nodeId: node,
+      app: { id: app.id, slug: app.slug },
+      removeVolumes: true,
+    });
+    expect(gateway.imageRemovals.map((removal) => removal.app.id)).not.toContain(app.id);
+  });
+
   it('validates references, slugs and node moves on create and update', async () => {
     const base = {
       name: unique('App'),

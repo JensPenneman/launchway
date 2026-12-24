@@ -58,8 +58,16 @@ export interface AgentGateway {
   cancelCheck(nodeId: NodeId, runId: CheckRunId): Promise<void>;
   /** `compose stop`; resolves with the resulting per-service status. */
   stopApp(nodeId: NodeId, app: AppTarget): Promise<ServiceStatus[]>;
-  /** `compose down` (`--volumes` when `removeVolumes`); removes the checkouts too. */
-  removeApp(nodeId: NodeId, app: AppTarget, removeVolumes: boolean): Promise<void>;
+  /**
+   * `compose down` (`--volumes` when `removeVolumes`); removes the checkouts too. With
+   * `removeImages` the agent also removes the images it recorded for the app.
+   */
+  removeApp(
+    nodeId: NodeId,
+    app: AppTarget,
+    removeVolumes: boolean,
+    options?: { removeImages?: boolean },
+  ): Promise<void>;
   appStatus(nodeId: NodeId, app: AppTarget): Promise<ServiceStatus[]>;
   /**
    * Streams container logs; `onLine` is called per line until the agent ends the

@@ -296,11 +296,22 @@ export class NodeAgentGateway implements AgentGateway {
     );
   }
 
-  async removeApp(nodeId: NodeId, app: AppTarget, removeVolumes: boolean): Promise<void> {
+  async removeApp(
+    nodeId: NodeId,
+    app: AppTarget,
+    removeVolumes: boolean,
+    options: { removeImages?: boolean } = {},
+  ): Promise<void> {
     await this.#request(
       nodeId,
       'remove',
-      { appId: app.id, slug: app.slug, removeVolumes },
+      {
+        appId: app.id,
+        slug: app.slug,
+        removeVolumes,
+        // Sent only when asked: an agent of an older version never sees the field.
+        ...(options.removeImages ? { removeImages: true } : {}),
+      },
       { kind: 'remove', timeoutMs: this.#timeouts.stopMs },
     );
   }

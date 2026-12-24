@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type AgentToServerMessage, type DeployPayload, generateId } from '@launchway/contracts';
 import { pino } from 'pino';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeploymentManager, Semaphore } from './deployments.js';
 import type { Runner, RunOptions, RunResult } from './exec.js';
 import { readRecord, writeRecord } from './image-cleanup.js';
@@ -100,6 +100,7 @@ beforeEach(async () => {
   managers = [];
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -886,6 +887,54 @@ describe('DeploymentManager images', () => {
     expect(infoLines()).toHaveLength(1);
     expect(infoLines()[0]).toContain('keeping 3 deployments');
     expect(results()).toHaveLength(1);
+  });
+
+  it('plans at most 25 images in each phase', async () => {
+    const fake = fakeDocker();
+    const app = newApp();
+    const ids = Array.from({ length: 26 }, () => generateId('dep'));
+    const sha = (n: number) => `sha256:${n.toString(16).padStart(64, '0')}`;
+    const images = new Map(
+      ids.map((id, i) => [sha(i + 1), { 'launchway.app': app.id, 'launchway.deployment': id }]),
+    );
+    imageDaemon(fake, images);
+    // The daemon refuses every removal, so each phase meets the whole record again.
+    const base = fake.on.image;
+    fake.on.image = (call) => (call.args[1] === 'rm' ? { code: 1 } : (base?.(call) ?? {}));
+    await mkdir(join(root, 'apps', app.id), { recursive: true });
+    await writeRecord(
+      new Workspace(root).imageRecordPath(app.id),
+      ids.map((id, i) => ({ deploymentId: id, imageIds: [sha(i + 1)] })),
+    );
+    manager(fake).deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
+    await waitFor(() => results().length === 1);
+    await settled(app.id);
+    const build = fake.calls.findIndex((c) => c.args.includes('build'));
+    const rm = imageCalls(fake, 'rm').map((c) => fake.calls.indexOf(c));
+    expect(rm.filter((at) => at < build)).toHaveLength(25);
+    expect(rm.filter((at) => at > build)).toHaveLength(25);
+  });
+
+  it('stops each phase at its time limit of 45 seconds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const fake = fakeDocker();
+    const app = newApp();
+    const old = generateId('dep');
+    await seedMany(app.id, [old], fake);
+    const base = fake.on.image;
+    fake.on.image = (call) => {
+      // The listing takes longer than the phase's budget.
+      if (call.args.includes('--all')) vi.setSystemTime(Date.now() + 45_001);
+      return base?.(call) ?? {};
+    };
+    manager(fake).deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
+    // No waitFor here: it reads the clock this case moves.
+    await settled(app.id);
+    expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
+    expect(imageCalls(fake, 'rm')).toEqual([]);
+    expect(infoLines()).toHaveLength(2);
+    for (const line of infoLines()) expect(line).toContain('stopped at the time limit');
+    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
   });
 
   it('does not run the after phase after a failed or a cancelled deployment', async () => {

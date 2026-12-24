@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LAUNCHWAY_LABELS, type RemovePayload } from '@launchway/contracts';
 import type { Logger } from 'pino';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppOps, ComposeCommandError } from './app-ops.js';
 import type { Runner, RunOptions, RunResult } from './exec.js';
 import { type RecordEntry, writeRecord } from './image-cleanup.js';
@@ -24,6 +24,7 @@ beforeEach(async () => {
   workspace = new Workspace(root);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -164,6 +165,45 @@ describe('AppOps.remove', () => {
     }
     expect(infos).toEqual(['image cleanup on remove']);
     expect(await exists(workspace.appDir(APP_ID))).toBe(false);
+  });
+
+  /** `count` images over entries of at most 50 ids, all present in the daemon. */
+  async function seedImages(count: number) {
+    const sha = (n: number) => `sha256:${n.toString(16).padStart(64, '0')}`;
+    const images = Array.from({ length: count }, (_, i) => ({
+      id: sha(i + 1),
+      deployment: `dep_${Math.floor(i / 50)}`,
+    }));
+    const entries = [...new Set(images.map((image) => image.deployment))].map((deploymentId) => ({
+      deploymentId,
+      imageIds: images.filter((image) => image.deployment === deploymentId).map((i) => i.id),
+    }));
+    await seedRecord(entries);
+    return images;
+  }
+
+  it('removes at most 100 recorded images', async () => {
+    const fake = fakeDocker(await seedImages(101));
+    const ops = new AppOps({ logger: recordingLogger().logger, workspace, run: fake.run });
+
+    await ops.remove(payload({ removeImages: true }));
+
+    expect(rmCalls(fake.calls)).toHaveLength(100);
+  });
+
+  it('stops removing images at its time limit of 30 seconds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const fake = fakeDocker(await seedImages(2));
+    // The listing takes longer than the budget.
+    const run: Runner = (command, args, options) => {
+      if (args[0] === 'image' && args[1] === 'ls') vi.setSystemTime(Date.now() + 30_001);
+      return fake.run(command, args, options);
+    };
+    const ops = new AppOps({ logger: recordingLogger().logger, workspace, run });
+
+    await ops.remove(payload({ removeImages: true }));
+
+    expect(rmCalls(fake.calls)).toEqual([]);
   });
 
   it('removes no image when the remove does not ask for it', async () => {

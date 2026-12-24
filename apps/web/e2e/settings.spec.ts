@@ -96,11 +96,11 @@ test('shows passkeys and sessions on the account page', async ({ page }) => {
 
 test('shows the kept number and saves a new one', async ({ page }) => {
   await page.goto('/settings?tab=platform');
-  await expect(page.getByLabel('Deployments whose images are kept')).toHaveValue('2');
-  await page.getByLabel('Deployments whose images are kept').fill('3');
+  await expect(page.getByLabel('Recent deployments spared by image cleanup')).toHaveValue('2');
+  await page.getByLabel('Recent deployments spared by image cleanup').fill('3');
   await page.getByRole('button', { name: 'Save image retention' }).click();
   await expect(page.getByText('Image retention saved')).toBeVisible();
-  await expect(page.getByLabel('Deployments whose images are kept')).toHaveValue('3');
+  await expect(page.getByLabel('Recent deployments spared by image cleanup')).toHaveValue('3');
 });
 
 test('refuses 0 and 11 before sending', async ({ page }) => {
@@ -112,10 +112,10 @@ test('refuses 0 and 11 before sending', async ({ page }) => {
   });
   await page.goto('/settings?tab=platform');
   const save = page.getByRole('button', { name: 'Save image retention' });
-  await page.getByLabel('Deployments whose images are kept').fill('0');
+  await page.getByLabel('Recent deployments spared by image cleanup').fill('0');
   await expect(page.getByText('Must be at least 1')).toBeVisible();
   await expect(save).toBeDisabled();
-  await page.getByLabel('Deployments whose images are kept').fill('11');
+  await page.getByLabel('Recent deployments spared by image cleanup').fill('11');
   await expect(page.getByText('Must be at most 10')).toBeVisible();
   await expect(save).toBeDisabled();
   expect(sent).toHaveLength(0);

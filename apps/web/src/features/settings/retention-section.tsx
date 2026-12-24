@@ -25,9 +25,11 @@ export function ImageRetentionCard({ settings }: { settings: Settings }) {
       <CardHeader>
         <CardTitle>Images</CardTitle>
         <CardDescription>
-          Older images the platform built are removed after a successful deployment and before a
-          build; previews are not counted, their images go when they close; images from before this
-          version are never removed; needs agents of this version.
+          After a successful deployment and before a build, the platform removes the images it built
+          for older deployments of an app. It spares the newest deployments counted here; the engine
+          may remove a replaced image by itself sooner. Previews are not counted; their images are
+          removed when they close. Images from before this version are left in place. Needs agents
+          of this version.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -39,7 +41,7 @@ export function ImageRetentionCard({ settings }: { settings: Settings }) {
             if (!keptError) save.mutate();
           }}
         >
-          <Field label="Deployments whose images are kept" error={keptError}>
+          <Field label="Recent deployments spared by image cleanup" error={keptError}>
             <Input
               inputMode="numeric"
               value={kept}

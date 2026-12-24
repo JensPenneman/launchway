@@ -519,7 +519,7 @@ class DeploymentRun {
         when === 'before the build'
           ? undefined
           : (record.entries.find((e) => e.deploymentId === deploymentId)?.imageIds.length ?? 0);
-      this.#system(summaryLine({ recorded, result, keeping: keepIds.length + 1 }));
+      this.#system(summaryLine({ recorded, result, spared: keepIds.length + 1 }));
       this.#warn([...(record.problem ? [record.problem] : []), ...result.warnings]);
     } catch (error) {
       this.#log.warn({ err: error }, `image cleanup ${when} failed`);

@@ -516,7 +516,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       }
       const line = cleanupLines(third.lines).find((l) => l.afterResult)?.line ?? '';
       expect(line).toMatch(/removed 2 of older deployments/);
-      expect(line).toMatch(/keeping 2 deployments/);
+      expect(line).toMatch(/spared: the newest 2 deployments/);
     });
 
     it('a pulled image stays and is never recorded', async () => {

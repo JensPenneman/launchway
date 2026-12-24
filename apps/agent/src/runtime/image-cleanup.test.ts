@@ -614,7 +614,7 @@ describe('limits', () => {
     expect(outcome.counts.removed).toBe(1);
     expect(docker.calls.filter((c) => c.args[1] === 'rm')).toHaveLength(1);
     expect(outcome.entries).toEqual([entry('dep_1', 2, 3)]);
-    expect(summaryLine({ recorded: 1, result: outcome, keeping: 2 })).toContain(
+    expect(summaryLine({ recorded: 1, result: outcome, spared: 2 })).toContain(
       'stopped at the time limit',
     );
   });
@@ -673,9 +673,9 @@ describe('lines', () => {
   it('writes one summary and one warning line', () => {
     const counts = { removed: 3, inUse: 1, gone: 0, stillTagged: 1, unknown: 0 };
     expect(
-      summaryLine({ recorded: 2, result: { counts, entries: [], warnings: [] }, keeping: 2 }),
+      summaryLine({ recorded: 2, result: { counts, entries: [], warnings: [] }, spared: 2 }),
     ).toBe(
-      'image cleanup: recorded 2 images of this deployment; removed 3 of older deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); keeping 2 deployments',
+      'image cleanup: recorded 2 images of this deployment; removed 3 of older deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); spared: the newest 2 deployments',
     );
     expect(warningLine([])).toBeUndefined();
     expect(warningLine(['a', 'b'])).toBe('image cleanup warning: a (and 1 more)');

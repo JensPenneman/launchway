@@ -64,10 +64,10 @@ export const MAX_IMAGE_KEEP_PER_APP = 10;
 /** Image keep count per app when the setting was never changed. */
 export const DEFAULT_IMAGE_KEEP_PER_APP = 2;
 
-/** Successful production deployments of an app whose images a node keeps. */
+/** How many of an app's newest successful production deployments the image cleanup spares on a node. */
 export const ImageKeepPerApp = z.number().int().min(1).max(MAX_IMAGE_KEEP_PER_APP).openapi({
   description:
-    'Successful production deployments of an app whose images a node keeps (after a deployment; before a build one more); previews are not counted, their images go when they close; needs agents of this version',
+    "How many of an app's newest successful production deployments the image cleanup spares on a node; it removes the images it built for older ones (after a deployment; before a build it spares one more). The engine may remove a replaced image by itself sooner. Previews are not counted; their images are removed when they close. Needs agents of this version",
   example: DEFAULT_IMAGE_KEEP_PER_APP,
 });
 export type ImageKeepPerApp = z.infer<typeof ImageKeepPerApp>;

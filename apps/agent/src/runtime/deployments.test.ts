@@ -893,7 +893,7 @@ describe('DeploymentManager images', () => {
     expect([...images.keys()]).toEqual([imageId('2'), imageId('3')]);
     expect((await recordOf(app.id)).map((entry) => entry.deploymentId)).toEqual([c, d]);
     expect(infoLines()).toHaveLength(1);
-    expect(infoLines()[0]).toContain('keeping 3 deployments');
+    expect(infoLines()[0]).toContain('spared: the newest 3 deployments');
     expect(results()).toHaveLength(1);
   });
 

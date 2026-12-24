@@ -559,7 +559,7 @@ export function summaryLine(args: {
   /** The images recorded for this deployment; absent before the build, when none is recorded yet. */
   recorded?: number | undefined;
   result: RemovalResult;
-  keeping: number;
+  spared: number;
 }): string {
   const { counts } = args.result;
   const detail = `${counts.inUse} in use, ${counts.gone} gone, ${counts.stillTagged} still tagged, ${counts.unknown} unknown`;
@@ -568,7 +568,7 @@ export function summaryLine(args: {
     args.recorded === undefined
       ? ''
       : `recorded ${plural(args.recorded, 'image')} of this deployment; `;
-  return `image cleanup: ${recorded}removed ${counts.removed} of older deployments (${detail}); keeping ${plural(args.keeping, 'deployment')}${stop}`;
+  return `image cleanup: ${recorded}removed ${counts.removed} of older deployments (${detail}); spared: the newest ${plural(args.spared, 'deployment')}${stop}`;
 }
 
 /** At most one warning line per phase; undefined when there was nothing to warn about. */

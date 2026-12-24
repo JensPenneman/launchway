@@ -845,7 +845,7 @@ describe('apps and deployments against PostgreSQL', () => {
 
   it("another node's deployments are not listed", async () => {
     const app = await createTestApp(edgeNode);
-    await seedDeployments(app.id, otherNode, ['superseded', 'running']);
+    await seedDeployments(app.id, otherNode, ['superseded', 'stopped']);
     const [own] = await seedDeployments(app.id, edgeNode, ['running']);
     expect(await retentionOfNextDeploy(app.id, edgeNode)).toEqual({
       keep: 2,

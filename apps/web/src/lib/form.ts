@@ -3,6 +3,9 @@ import { type FieldErrors, type FieldValues, type Resolver, set } from 'react-ho
 
 type Issue = z.core.$ZodRawIssue;
 
+/** The number in a text field; an empty field is NaN, so a schema refuses it. */
+export const number = (text: string) => (text.trim() === '' ? Number.NaN : Number(text));
+
 /** Friendlier wording for Zod's default messages (schema-specific messages still win). */
 export function friendlyMessage(issue: Issue): string | undefined {
   switch (issue.code) {

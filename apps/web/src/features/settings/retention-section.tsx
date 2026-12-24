@@ -8,9 +8,7 @@ import { Field } from '@/components/field';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { fieldError } from '@/lib/form';
-
-const number = (text: string) => (text.trim() === '' ? Number.NaN : Number(text));
+import { fieldError, number } from '@/lib/form';
 
 /** Platform setting of the images of deployments: how many successful production deployments per app a node keeps. */
 export function ImageRetentionCard({ settings }: { settings: Settings }) {

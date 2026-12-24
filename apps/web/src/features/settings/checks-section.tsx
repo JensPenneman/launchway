@@ -16,9 +16,8 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { memoryHint } from '@/features/settings/check-limits';
-import { fieldError } from '@/lib/form';
+import { fieldError, number } from '@/lib/form';
 
-const number = (text: string) => (text.trim() === '' ? Number.NaN : Number(text));
 const required = (text: string, error: string | undefined) =>
   text.trim() === '' ? 'Required' : error;
 

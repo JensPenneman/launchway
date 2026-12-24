@@ -59,6 +59,7 @@ beforeEach(async () => {
   fsCalls.rename.length = 0;
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -528,6 +529,41 @@ describe('recording', () => {
     ]);
   });
 
+  it('leaves out a name over 256 characters and still reads the record', async () => {
+    const [fitting, long] = ['a'.repeat(256), 'b'.repeat(257)];
+    const path = join(dir, 'images.json');
+    await writeRecord(path, appendBuilt([], 'dep_1', [id(1)], [fitting, long]).entries);
+    expect(await readRecord(path)).toEqual({
+      entries: [{ ...entry('dep_1', 1), names: [fitting] }],
+    });
+  });
+
+  /** A recording whose listing takes `listingMs` of a faked clock. */
+  async function slowListing(listingMs: number) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const docker = fake({
+      'image ls': () => {
+        vi.setSystemTime(Date.now() + listingMs);
+        return ls(id(1));
+      },
+    });
+    const path = join(dir, 'images.json');
+    const warnings = await recordBuilt(docker.run, path, APP, 'dep_1', BUILD);
+    return { docker, warnings, path };
+  }
+
+  it('the two recording calls share ten seconds', async () => {
+    const { docker } = await slowListing(7_000);
+    expect(docker.calls.map((call) => call.options.timeoutMs)).toEqual([10_000, 3_000]);
+  });
+
+  it('does not start the second recording call with under two seconds left', async () => {
+    const { docker, warnings, path } = await slowListing(8_500);
+    expect(docker.keys()).toEqual(['image ls']);
+    expect(warnings).toEqual(['the names of 1 built images could not be read; not recorded']);
+    expect((await readRecord(path)).entries).toEqual([]);
+  });
+
   it('reads an entry without names as one with none', async () => {
     const path = join(dir, 'images.json');
     const bare = { deploymentId: 'dep_1', imageIds: [id(1)] };
@@ -690,6 +726,25 @@ describe('references and uses', () => {
     'container inspect': () => ({ stdout: containerLine('a', id(9), mounts, asked) }),
   });
 
+  it("a name of another deployment's entry does not count", async () => {
+    const entries = [
+      { ...entry('dep_1', 1), names: ['a:1'] },
+      { ...entry('dep_2', 2), names: ['b:1'] },
+    ];
+    const docker = fake({
+      'image inspect': () => ({
+        stdout: inspectOf([{ id: id(1), deploymentId: 'dep_1', tags: ['b:1'] }]),
+      }),
+    });
+    const outcome = await removeRecorded(
+      { run: docker.run, appId: APP, entries },
+      planRemovals(entries, ['dep_2'], 'dep_9', 25),
+      OPTIONS,
+    );
+    expect(outcome.counts).toMatchObject({ stillTagged: 1, removed: 0 });
+    expect(docker.keys()).toEqual(['image inspect']);
+  });
+
   it('keeps an image that another repository references by digest', async () => {
     const { docker, run } = one({ digests: [`other/app@${DIGEST}`] });
     const outcome = await run();
@@ -827,6 +882,21 @@ describe('references and uses', () => {
 });
 
 describe('limits', () => {
+  it('gives a command at most 15 seconds, and never more than the phase has left', async () => {
+    let clock = 0;
+    const { docker, run } = setUp([entry('dep_1', 1, 2)], {
+      ...healthy('dep_1', 1, 2),
+      'image rm': () => {
+        clock = 38_000;
+        return {};
+      },
+    });
+    await run(OPTIONS, { now: () => clock });
+    expect(docker.calls.map((call) => call.options.timeoutMs)).toEqual([
+      15_000, 15_000, 15_000, 15_000, 7_000, 7_000,
+    ]);
+  });
+
   it('stops at the removal cap', async () => {
     const entries = [entry('dep_1', 1, 2, 3, 4)];
     const docker = fake(healthy('dep_1', 1, 2, 3, 4));

@@ -111,6 +111,16 @@ describe('settings routes (authorization and validation)', () => {
     expect(await res.json()).toMatchObject({ status: 400 });
   });
 
+  it('rejects an imageKeepPerApp of 0 and 11', async () => {
+    const app = createApp(createTestDeps({ auth: fixedAuth(testPrincipal('admin')) }));
+    for (const imageKeepPerApp of [0, 11]) {
+      const res = await app.request('/api/v1/settings', patch({ imageKeepPerApp }));
+      expect(res.status).toBe(400);
+      const problem = (await res.json()) as { errors: { path: string }[] };
+      expect(problem.errors.map((e) => e.path)).toEqual(['body.imageKeepPerApp']);
+    }
+  });
+
   it('accepts only one forward-auth form per request and validates the target', async () => {
     const app = createApp(createTestDeps({ auth: fixedAuth(testPrincipal('admin')) }));
     const target = {

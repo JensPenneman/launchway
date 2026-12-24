@@ -120,6 +120,7 @@ export const Settings = z
         'Queued check runs a node may hold, all apps together; runs beyond it end at once with error, reason queue-full',
       example: 100,
     }),
+    imageKeepPerApp: ImageKeepPerApp,
     notifyUrlSet: z.boolean().openapi({
       description:
         'Whether an ntfy topic URL is stored; the URL is write-only because the topic name can be the secret (read-only)',
@@ -151,6 +152,7 @@ export const UpdateSettingsInput = z
     checkConcurrency: CheckConcurrency.optional(),
     checkMaxQueuedPerApp: CheckQueueLimit.optional(),
     checkMaxQueuedPerNode: CheckQueueLimit.optional(),
+    imageKeepPerApp: ImageKeepPerApp.optional(),
     notifyUrl: NotifyUrl.nullable().optional(),
     notifyToken: NotifyToken.nullable().optional(),
   })

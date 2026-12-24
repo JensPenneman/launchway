@@ -38,6 +38,7 @@ const WRITABLE_KEYS = [
   'checkConcurrency',
   'checkMaxQueuedPerApp',
   'checkMaxQueuedPerNode',
+  'imageKeepPerApp',
   'notifyUrl',
 ] as const satisfies readonly (keyof UpdateSettingsInput & keyof SettingsRow)[];
 
@@ -95,6 +96,7 @@ export function createSettingsService(
       checkConcurrency: row.checkConcurrency,
       checkMaxQueuedPerApp: row.checkMaxQueuedPerApp,
       checkMaxQueuedPerNode: row.checkMaxQueuedPerNode,
+      imageKeepPerApp: row.imageKeepPerApp,
       notifyUrlSet: row.notifyUrl !== null,
       notifyTokenSet: row.notifyTokenEncrypted !== null,
       updatedAt: row.updatedAt.toISOString(),

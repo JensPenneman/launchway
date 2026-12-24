@@ -178,4 +178,33 @@ describe('settings against PostgreSQL', () => {
 
     await app.request('/api/v1/settings', json('PATCH', { forwardAuthUrl: null }));
   });
+
+  it('reads the default kept number 2', async () => {
+    const app = createApp(createTestDeps({ db, auth: fixedAuth(admin) }));
+    const res = await app.request('/api/v1/settings');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ imageKeepPerApp: 2 });
+  });
+
+  it('writes and reads back the kept number with an audit event', async () => {
+    const app = createApp(createTestDeps({ db, auth: fixedAuth(admin) }));
+    const updated = await app.request('/api/v1/settings', json('PATCH', { imageKeepPerApp: 5 }));
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ imageKeepPerApp: 5 });
+
+    const reread = (await (await app.request('/api/v1/settings')).json()) as {
+      imageKeepPerApp: number;
+    };
+    expect(reread.imageKeepPerApp).toBe(5);
+
+    const audits = await db
+      .select({ summary: auditEvents.summary })
+      .from(auditEvents)
+      .where(eq(auditEvents.action, 'settings.update'));
+    expect(audits.map((a) => a.summary)).toContainEqual({
+      imageKeepPerApp: { from: 2, to: 5 },
+    });
+
+    await app.request('/api/v1/settings', json('PATCH', { imageKeepPerApp: 2 }));
+  });
 });

@@ -141,6 +141,7 @@ describe('dynamic DNS service', () => {
       checkConcurrency: 1,
       checkMaxQueuedPerApp: 30,
       checkMaxQueuedPerNode: 100,
+      imageKeepPerApp: 2,
       notifyUrlSet: false,
       notifyTokenSet: false,
       updatedAt: new Date().toISOString(),

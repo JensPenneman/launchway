@@ -1,0 +1,1 @@
+ALTER TABLE "settings" ADD COLUMN "image_keep_per_app" integer DEFAULT 2 NOT NULL;

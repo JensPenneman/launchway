@@ -40,7 +40,7 @@ mounts, so the node has to read the containers itself.
    looks can tell (the limits are under Consequences). A digest reference in
    the repository of a name the build gave counts as the build's own. When the
    containers cannot be read, nothing is removed. A refused removal is looked
-   at again: in use when a container of any state has that id as its own image,
+   at again: in use when a container of any state runs from it or mounts it,
    otherwise it stays with a warning.
 3. **The kept number spares the newest deployments.** Each deploy message of a
    production deployment carries the kept number and the newest successful
@@ -92,11 +92,12 @@ mounts, so the node has to read the containers itself.
   older builds itself; on the containerd store the engine may have removed them
   already, and Launchway records them as gone.
 - Three narrow moments are accepted. A container that mounts an image through a
-  name its build did not give, and that has since moved to another image, is
-  not recognised: the engine reports only the name. A container that starts to
-  mount an image after the containers were read in a removal step is not seen.
-  In both cases the image can be removed although it is mounted. A name given to
-  an image between the last look at it and its removal is not seen either.
+  name its build did not give, and that has since moved to another image or been
+  removed, is not recognised: the engine reports only the name. A container that
+  starts to mount an image after the containers were read in a removal step is
+  not seen. In both cases the image can be removed although it is mounted. A
+  name given to an image between the last look at it and its removal is not seen
+  either.
 - A digest reference in the repository of a name the build gave does not keep an
   image.
 - When two services of an app build under the same image name, only one of the

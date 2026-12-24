@@ -974,26 +974,26 @@ For branch pushes, tag the image with the commit
 ## Disk use
 
 Launchway builds the images of a deployment on its node and removes the images
-of older deployments, so the images of an app take bounded room on each node. A
-rollback rebuilds from source, and the engine's build cache makes that fast;
-older images are not what a rollback needs. It removes only images that its own
-agent recorded right after a build, for the app that built them, and only while
-every name they carry, by tag or by digest, is one their build gave them ([ADR
-0024](adr/0024-remove-only-recorded-images.md)). A digest reference in the
+of older deployments, apart from the exceptions below. A rollback rebuilds from
+source, and the engine's build cache makes that fast; older images are not what
+a rollback needs. It removes only images that its own agent recorded right after
+a build, for the app that built them, and only while every name they carry, by
+tag or by digest, is one their build gave them
+([ADR 0024](adr/0024-remove-only-recorded-images.md)). A digest reference in the
 repository of one of those names counts as the build's own, so it does not keep
-an image. Images that were pulled, committed or built by hand are never
-removed, with one exception: an image built by hand or committed that carries
-an app's id, the id of its pending deployment and a name that this deployment's
-build gives is taken for the build's own image. An image that a container, in
-any state, runs from or mounts stays, within the limits below.
+an image. Images that were pulled, committed or built by hand are never removed,
+with one exception: an image built by hand or committed that carries an app's
+id, the id of its pending deployment and a name that this deployment's build
+gives is taken for the build's own image. An image that a container, in any
+state, runs from or mounts stays, within the limits below.
 
 **Limits of the checks.** The agent looks at the containers and at an image's
 names before it removes the image, not while it does. Three narrow moments are
 accepted:
 
 - A container mounts an image through a name its build did not give, and that
-  name has since moved to another image. The engine reports only the name, so
-  the image can be removed although the container mounts it.
+  name has since moved to another image or been removed. The engine reports only
+  the name, so the image can be removed although the container mounts it.
 - A container starts to mount an image after the containers were read in that
   removal step. The image can still be removed.
 - A name is given to an image between the last look at it and its removal. The

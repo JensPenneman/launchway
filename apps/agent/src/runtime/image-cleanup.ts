@@ -590,7 +590,8 @@ async function readContainers(docker: Docker): Promise<Container[] | undefined> 
       .filter((line) => /^[0-9a-f]{64}$/.test(line));
   };
   const ids = await list();
-  if (!ids || ids.length === 0) return ids;
+  if (!ids) return undefined;
+  if (ids.length === 0) return [];
   // A container that vanished since the listing fails the call; the other lines still count.
   const inspect = await tryRun(() =>
     docker(['container', 'inspect', '--format', CONTAINER_FORMAT, '--', ...ids], INSPECT_BYTES),

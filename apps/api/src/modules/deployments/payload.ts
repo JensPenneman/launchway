@@ -3,6 +3,7 @@ import {
   type AppPreviewSettings,
   type DeploymentId,
   DeployPayload,
+  DeployRetention,
   type ForwardAuthTarget,
   type NodeId,
   PLATFORM_ENV_PREFIX,
@@ -69,6 +70,36 @@ export interface DeployPayloadInput {
   readonly nodeAllowedBindRoots: readonly string[];
   /** `settings.edge_node_id`. */
   readonly edgeNodeId: NodeId | null;
+  /** Image keep set of a production deployment (see `toRetention`); ignored for a preview. */
+  readonly retention?: DeployRetention;
+}
+
+/** The retention part of a deploy message, or the reason it cannot be sent. */
+export type RetentionResult =
+  | { readonly ok: true; readonly retention: DeployRetention }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Parses the kept number and the ids of the newest kept successful production deployments with the
+ * agent's own schema. Values are never echoed: the reason names only the failing paths.
+ */
+export function toRetention(keep: number, ids: readonly DeploymentId[]): RetentionResult {
+  const parsed = DeployRetention.safeParse({ keep, keepDeploymentIds: [...ids] });
+  if (parsed.success) return { ok: true, retention: parsed.data };
+  const paths = parsed.error.issues.map((issue) => issue.path.join('.') || '(root)');
+  return { ok: false, reason: `retention is invalid at ${[...new Set(paths)].join(', ')}` };
+}
+
+/** The retention part to send, or undefined after `onInvalid` was told why it was left out. */
+export function retentionOrNull(
+  keep: number,
+  ids: readonly DeploymentId[],
+  onInvalid: (reason: string) => void,
+): DeployRetention | undefined {
+  const result = toRetention(keep, ids);
+  if (result.ok) return result.retention;
+  onInvalid(result.reason);
+  return undefined;
 }
 
 /** Raised when the assembled payload violates the agent contract (values are never included). */
@@ -200,6 +231,7 @@ export function buildDeployPayload(input: DeployPayloadInput): DeployPayload {
       trustedMounts: preview ? false : input.app.trustedMounts,
       allowedBindRoots: preview ? [] : [...input.nodeAllowedBindRoots],
     },
+    ...(input.retention && !preview ? { retention: input.retention } : {}),
   };
   const parsed = DeployPayload.safeParse(candidate);
   if (!parsed.success) {

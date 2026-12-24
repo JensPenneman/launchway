@@ -5,7 +5,21 @@ import {
   previewAgentAppId,
   QUEUED_DEPLOYMENT_TIMEOUT_MS,
 } from '@launchway/contracts';
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, or, type SQL } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  or,
+  type SQL,
+} from 'drizzle-orm';
 import type { Deps } from '../../deps.js';
 import { AgentRequestError, AgentUnavailableError } from '../../lib/agent-gateway.js';
 import { systemActor } from '../../lib/auth-context.js';
@@ -21,7 +35,7 @@ import { previews } from '../previews/schema.js';
 import { routes } from '../routes/schema.js';
 import { createSettingsService } from '../settings/service.js';
 import { ACTIVE_STATUSES, announceStatus, type DeploymentRow } from './model.js';
-import { buildDeployPayload } from './payload.js';
+import { buildDeployPayload, retentionOrNull } from './payload.js';
 import { deployments } from './schema.js';
 
 /** Interval of the worker that re-dispatches queued deployments and fails stale ones. */
@@ -254,7 +268,35 @@ export function createDispatcher(deps: Deps): Dispatcher {
         ),
       )
       .orderBy(asc(routes.createdAt), asc(routes.id));
-    const { edgeNodeId, forwardAuthTarget } = await settings.get();
+    const { edgeNodeId, forwardAuthTarget, imageKeepPerApp } = await settings.get();
+    // Only a production deployment carries the keep list: the newest kept successful production
+    // deployments of this app on this node, without the deployment itself.
+    const retention = deployment.previewId
+      ? undefined
+      : retentionOrNull(
+          imageKeepPerApp,
+          (
+            await deps.db
+              .select({ id: deployments.id })
+              .from(deployments)
+              .where(
+                and(
+                  eq(deployments.appId, app.id),
+                  isNull(deployments.previewId),
+                  eq(deployments.nodeId, deployment.nodeId),
+                  inArray(deployments.status, ['running', 'superseded', 'stopped']),
+                  ne(deployments.id, deployment.id),
+                ),
+              )
+              .orderBy(desc(deployments.createdAt), desc(deployments.id))
+              .limit(imageKeepPerApp)
+          ).map((row) => row.id),
+          (reason) =>
+            logger.error(
+              { appId: app.id, deploymentId: deployment.id, reason },
+              'retention part left out',
+            ),
+        );
     return buildDeployPayload({
       deployment,
       app,
@@ -282,6 +324,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
       nodeLanIp: node?.lanIp ?? null,
       nodeAllowedBindRoots: node?.allowedBindRoots ?? [],
       edgeNodeId,
+      ...(retention ? { retention } : {}),
     });
   }
 

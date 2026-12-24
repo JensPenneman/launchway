@@ -74,8 +74,9 @@ export interface GatewayTimeouts {
 const DEFAULT_TIMEOUTS: GatewayTimeouts = {
   deployAckMs: 30_000,
   statusMs: 30_000,
-  // Above the agent's worst case: unwinding a deployment plus `compose stop` (5 min limit).
-  stopMs: 360_000,
+  // Above the agent's worst case: unwinding a deployment (also its image cleanup step, which a
+  // stop aborts) plus `compose stop` (5 min limit).
+  stopMs: 420_000,
   cancelMs: 30_000,
   checkAckMs: 30_000,
   checkCancelMs: 30_000,

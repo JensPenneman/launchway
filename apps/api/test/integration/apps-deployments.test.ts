@@ -20,6 +20,7 @@ import {
   envVars,
   githubConnections,
   nodes,
+  previews,
   routes,
   settings,
   users,
@@ -139,6 +140,43 @@ describe('apps and deployments against PostgreSQL', () => {
       outcome: 'succeeded',
       services: SERVICES,
     });
+  }
+
+  /** Inserts finished deployments of the app, oldest first, and returns their ids in that order. */
+  async function seedDeployments(
+    appId: string,
+    nodeId: NodeId,
+    statuses: readonly Deployment['status'][],
+    extra: { previewId?: string; environmentName?: string } = {},
+  ): Promise<string[]> {
+    const ids: string[] = [];
+    let at = Date.now() - 3_600_000;
+    for (const status of statuses) {
+      at += 1_000;
+      const [row] = await db
+        .insert(deployments)
+        .values({
+          appId,
+          nodeId,
+          ref: 'v1.0.0',
+          commitSha: sha('v1.0.0'),
+          status,
+          createdAt: new Date(at),
+          ...extra,
+        } as typeof deployments.$inferInsert)
+        .returning({ id: deployments.id });
+      if (!row) throw new Error('no deployment');
+      ids.push(row.id);
+    }
+    return ids;
+  }
+
+  /** Deploys v2.0.0 and returns the retention part the gateway received. */
+  async function retentionOfNextDeploy(appId: string, nodeId: NodeId): Promise<unknown> {
+    gateway.connect(nodeId);
+    const deployment = await deploy(appId, 'v2.0.0');
+    return gateway.deployed.find((d) => d.payload.deploymentId === deployment.id)?.payload
+      .retention;
   }
 
   beforeAll(async () => {
@@ -734,5 +772,100 @@ describe('apps and deployments against PostgreSQL', () => {
       LAUNCHWAY_COMMIT_SHA_SHORT: sha('v1.1.0').slice(0, 7),
       LAUNCHWAY_NODE: node?.name,
     });
+  });
+
+  it('lists the newest kept successful production deployments of the app on its node', async () => {
+    const app = await createTestApp(edgeNode);
+    const ids = await seedDeployments(app.id, edgeNode, [
+      'superseded',
+      'stopped',
+      'superseded',
+      'running',
+    ]);
+    expect(await retentionOfNextDeploy(app.id, edgeNode)).toEqual({
+      keep: 2,
+      keepDeploymentIds: [ids[3], ids[2]],
+    });
+  });
+
+  it('failed and cancelled deployments are never listed', async () => {
+    const app = await createTestApp(edgeNode);
+    const ids = await seedDeployments(app.id, edgeNode, [
+      'superseded',
+      'failed',
+      'cancelled',
+      'running',
+      'failed',
+    ]);
+    expect(await retentionOfNextDeploy(app.id, edgeNode)).toEqual({
+      keep: 2,
+      keepDeploymentIds: [ids[3], ids[0]],
+    });
+  });
+
+  it("a preview's deployments are never listed for production", async () => {
+    const app = await createTestApp(edgeNode);
+    const [preview] = await db
+      .insert(previews)
+      .values({
+        appId: app.id,
+        prNumber: 9,
+        prTitle: 'Try',
+        headSha: sha('main'),
+        branch: 'feat/x',
+        hostname: `${unique('p')}.preview.example.com`,
+        status: 'running',
+      })
+      .returning({ id: previews.id });
+    await seedDeployments(app.id, edgeNode, ['superseded', 'running'], {
+      previewId: preview?.id ?? '',
+      environmentName: 'preview/pr-9',
+    });
+    const [production] = await seedDeployments(app.id, edgeNode, ['running']);
+    expect(await retentionOfNextDeploy(app.id, edgeNode)).toEqual({
+      keep: 2,
+      keepDeploymentIds: [production],
+    });
+  });
+
+  it("another node's deployments are not listed", async () => {
+    const app = await createTestApp(edgeNode);
+    await seedDeployments(app.id, otherNode, ['superseded', 'running']);
+    const [own] = await seedDeployments(app.id, edgeNode, ['running']);
+    expect(await retentionOfNextDeploy(app.id, edgeNode)).toEqual({
+      keep: 2,
+      keepDeploymentIds: [own],
+    });
+  });
+
+  it('kept number 1 lists only the newest successful one', async () => {
+    const app = await createTestApp(edgeNode);
+    const ids = await seedDeployments(app.id, edgeNode, ['superseded', 'running']);
+    await db.update(settings).set({ imageKeepPerApp: 1 }).where(eq(settings.id, 1));
+    try {
+      expect(await retentionOfNextDeploy(app.id, edgeNode)).toEqual({
+        keep: 1,
+        keepDeploymentIds: [ids[1]],
+      });
+    } finally {
+      await db.update(settings).set({ imageKeepPerApp: 2 }).where(eq(settings.id, 1));
+    }
+  });
+
+  it('the deploy message the gateway receives carries the kept number and the newest successful production deployments', async () => {
+    const app = await createTestApp(edgeNode);
+    const ids = await seedDeployments(app.id, edgeNode, [
+      'superseded',
+      'superseded',
+      'superseded',
+      'running',
+    ]);
+    await db.update(settings).set({ imageKeepPerApp: 3 }).where(eq(settings.id, 1));
+    try {
+      const retention = await retentionOfNextDeploy(app.id, edgeNode);
+      expect(retention).toEqual({ keep: 3, keepDeploymentIds: [ids[3], ids[2], ids[1]] });
+    } finally {
+      await db.update(settings).set({ imageKeepPerApp: 2 }).where(eq(settings.id, 1));
+    }
   });
 });

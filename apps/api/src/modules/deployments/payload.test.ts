@@ -4,6 +4,8 @@ import {
   buildDeployPayload,
   type DeployPayloadInput,
   InvalidDeployPayloadError,
+  retentionOrNull,
+  toRetention,
 } from './payload.js';
 
 const edge = generateId('node');
@@ -261,5 +263,53 @@ describe('buildDeployPayload for previews', () => {
       LAUNCHWAY_PREVIEW_NUMBER: '',
       LAUNCHWAY_PUBLIC_URL: 'https://trail.example.com',
     });
+  });
+});
+
+describe('retention in the deploy message', () => {
+  const kept = [generateId('dep'), generateId('dep')];
+
+  it('carries the retention it is given', () => {
+    const result = toRetention(2, kept);
+    expect(result).toEqual({ ok: true, retention: { keep: 2, keepDeploymentIds: kept } });
+    if (!result.ok) throw new Error('expected a retention');
+    expect(buildDeployPayload(input({ retention: result.retention })).retention).toEqual({
+      keep: 2,
+      keepDeploymentIds: kept,
+    });
+    expect(buildDeployPayload(input()).retention).toBeUndefined();
+  });
+
+  it('a preview deployment carries no retention', () => {
+    const result = toRetention(2, kept);
+    if (!result.ok) throw new Error('expected a retention');
+    const payload = buildDeployPayload(
+      input({
+        retention: result.retention,
+        preview: {
+          number: 7,
+          agentAppId: generateId('app'),
+          branch: 'feat/x',
+          hostname: 'x.preview.example.com',
+          envOverrides: {},
+          composeFiles: null,
+        },
+      }),
+    );
+    expect(payload.retention).toBeUndefined();
+  });
+
+  it('an invalid retention is logged as an error and left out of the payload', () => {
+    const result = toRetention(1, kept);
+    expect(result).toEqual({ ok: false, reason: 'retention is invalid at keepDeploymentIds' });
+    const reasons: string[] = [];
+    expect(retentionOrNull(1, kept, (reason) => reasons.push(reason))).toBeUndefined();
+    expect(reasons).toEqual(['retention is invalid at keepDeploymentIds']);
+    expect(retentionOrNull(2, kept, (reason) => reasons.push(reason))).toEqual({
+      keep: 2,
+      keepDeploymentIds: kept,
+    });
+    expect(reasons).toHaveLength(1);
+    expect(buildDeployPayload(input()).retention).toBeUndefined();
   });
 });

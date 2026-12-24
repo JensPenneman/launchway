@@ -3,6 +3,9 @@ name: Release Please
 on:
   push:
     branches: [main]
+  # A merge made by GitHub's auto-merge with the workflow token (Dependabot's
+  # pull requests) starts no run; start one by hand before releasing.
+  workflow_dispatch:
 
 permissions: {}
 

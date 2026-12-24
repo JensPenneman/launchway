@@ -8,6 +8,13 @@ import type { Logger } from 'pino';
 import { composeArgs } from './compose.js';
 import { parseComposePs } from './compose-output.js';
 import { childEnv, type Runner, runProcess } from './exec.js';
+import {
+  CLOSE_PHASE,
+  planRemovals,
+  readRecord,
+  removeRecorded,
+  warningLine,
+} from './image-cleanup.js';
 import { Tail } from './lines.js';
 import type { Workspace } from './workspace.js';
 
@@ -16,6 +23,8 @@ export interface AppOpsOptions {
   workspace: Workspace;
   run?: Runner;
   env?: NodeJS.ProcessEnv;
+  /** Aborted at agent shutdown; ends a running image removal on remove. */
+  signal?: AbortSignal;
 }
 
 /** A Compose command failed; the message carries its last stderr lines. */
@@ -46,12 +55,63 @@ export class AppOps {
     return this.status(target);
   }
 
-  /** `down --remove-orphans [--volumes]` and deletes the app's checkouts. */
+  /**
+   * `down --remove-orphans [--volumes]`, then the recorded images when the server asks, then
+   * deletes the app's checkouts. A failed `down` throws and removes no image.
+   */
   async remove(target: RemovePayload): Promise<void> {
     const args = ['down', '--remove-orphans', '--timeout', '60'];
     if (target.removeVolumes) args.push('--volumes');
     await this.#compose(target, args, 5 * 60_000);
+    await this.#removeRecordedImages(target);
     await this.#options.workspace.removeApp(target.appId);
+  }
+
+  /** Never throws: a failing removal is logged and the remove goes on. */
+  async #removeRecordedImages(target: RemovePayload): Promise<void> {
+    const { removeImages } = target;
+    if (removeImages === undefined || removeImages === false) return;
+    if (removeImages !== true) {
+      this.#options.logger.warn(
+        { appId: target.appId },
+        'removeImages is not a boolean; no image removed',
+      );
+      return;
+    }
+    try {
+      const { entries, problem } = await readRecord(
+        this.#options.workspace.imageRecordPath(target.appId),
+      );
+      if (problem) this.#options.logger.warn({ problem }, 'image record unreadable on remove');
+      // Nothing is kept on remove: every recorded id goes, the app's record goes with its folder.
+      const plan = planRemovals(entries, [], '', CLOSE_PHASE.cap);
+      const env = this.#options.env ?? childEnv();
+      const run: Runner = (command, args, options) => this.#run(command, args, { ...options, env });
+      const result = await removeRecorded({ run, appId: target.appId, entries }, plan, {
+        ...CLOSE_PHASE,
+        ...(this.#options.signal ? { signal: this.#options.signal } : {}),
+      });
+      const { counts } = result;
+      this.#options.logger.info(
+        {
+          appId: target.appId,
+          removed: counts.removed,
+          inUse: counts.inUse,
+          gone: counts.gone,
+          stillTagged: counts.stillTagged,
+          unknown: counts.unknown,
+          stoppedBy: result.stoppedBy,
+        },
+        'image cleanup on remove',
+      );
+      const warning = warningLine(result.warnings);
+      if (warning) this.#options.logger.warn(warning);
+    } catch (error) {
+      this.#options.logger.warn(
+        { err: error, appId: target.appId },
+        'image removal on remove failed',
+      );
+    }
   }
 
   async #compose(target: AppTargetPayload, command: string[], timeoutMs: number): Promise<string> {

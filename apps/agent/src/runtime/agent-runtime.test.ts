@@ -34,7 +34,7 @@ describe('shutdown', () => {
     const deploymentId = generateId('dep');
     await mkdir(join(root, 'apps', app.appId), { recursive: true });
     await writeRecord(new Workspace(root).imageRecordPath(app.appId), [
-      { deploymentId, imageIds: [IMAGE] },
+      { deploymentId, imageIds: [IMAGE], names: [] },
     ]);
     let rmSignal: AbortSignal | undefined;
     let started!: () => void;

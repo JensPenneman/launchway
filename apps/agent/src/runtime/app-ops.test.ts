@@ -143,8 +143,8 @@ async function exists(path: string): Promise<boolean> {
 describe('AppOps.remove', () => {
   it('removes the recorded images after down when asked, then deletes the app directory', async () => {
     await seedRecord([
-      { deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A, IMAGE_B] },
-      { deploymentId: NEW_DEPLOYMENT, imageIds: [] },
+      { deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A, IMAGE_B], names: [] },
+      { deploymentId: NEW_DEPLOYMENT, imageIds: [], names: [] },
     ]);
     const fake = fakeDocker([
       { id: IMAGE_A, deployment: OLD_DEPLOYMENT },
@@ -177,6 +177,7 @@ describe('AppOps.remove', () => {
     const entries = [...new Set(images.map((image) => image.deployment))].map((deploymentId) => ({
       deploymentId,
       imageIds: images.filter((image) => image.deployment === deploymentId).map((i) => i.id),
+      names: [],
     }));
     await seedRecord(entries);
     return images;
@@ -194,9 +195,9 @@ describe('AppOps.remove', () => {
   it('stops removing images at its time limit of 30 seconds', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const fake = fakeDocker(await seedImages(2));
-    // The listing takes longer than the budget.
+    // The inspect takes longer than the budget.
     const run: Runner = (command, args, options) => {
-      if (args[0] === 'image' && args[1] === 'ls') vi.setSystemTime(Date.now() + 30_001);
+      if (args[0] === 'image' && args[1] === 'inspect') vi.setSystemTime(Date.now() + 30_001);
       return fake.run(command, args, options);
     };
     const ops = new AppOps({ logger: recordingLogger().logger, workspace, run });
@@ -207,7 +208,7 @@ describe('AppOps.remove', () => {
   });
 
   it('removes no image when the remove does not ask for it', async () => {
-    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A] }]);
+    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A], names: [] }]);
     const fake = fakeDocker([{ id: IMAGE_A, deployment: OLD_DEPLOYMENT }]);
     const { logger, warnings } = recordingLogger();
     const ops = new AppOps({ logger, workspace, run: fake.run });
@@ -220,7 +221,7 @@ describe('AppOps.remove', () => {
   });
 
   it('a non-boolean removeImages gets a logger warning and removes nothing', async () => {
-    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A] }]);
+    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A], names: [] }]);
     const fake = fakeDocker([{ id: IMAGE_A, deployment: OLD_DEPLOYMENT }]);
     const { logger, warnings } = recordingLogger();
     const ops = new AppOps({ logger, workspace, run: fake.run });
@@ -233,7 +234,7 @@ describe('AppOps.remove', () => {
   });
 
   it('a failing image removal does not fail the remove', async () => {
-    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A] }]);
+    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A], names: [] }]);
     const fake = fakeDocker([{ id: IMAGE_A, deployment: OLD_DEPLOYMENT }], { rmCode: 1 });
     const { logger } = recordingLogger();
     const ops = new AppOps({ logger, workspace, run: fake.run });
@@ -245,7 +246,7 @@ describe('AppOps.remove', () => {
   });
 
   it('removes nothing when down fails', async () => {
-    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A] }]);
+    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A], names: [] }]);
     const fake = fakeDocker([{ id: IMAGE_A, deployment: OLD_DEPLOYMENT }], { downCode: 1 });
     const { logger } = recordingLogger();
     const ops = new AppOps({ logger, workspace, run: fake.run });
@@ -259,7 +260,7 @@ describe('AppOps.remove', () => {
   });
 
   it('shutdown ends the removal on remove', async () => {
-    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A] }]);
+    await seedRecord([{ deploymentId: OLD_DEPLOYMENT, imageIds: [IMAGE_A], names: [] }]);
     const stopping = new AbortController();
     let holding!: () => void;
     const rmStarted = new Promise<void>((resolve) => {

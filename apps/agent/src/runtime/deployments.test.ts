@@ -668,7 +668,9 @@ function imageDaemon(fake: FakeDocker, images: Map<string, Record<string, string
       const ids = call.args.slice(call.args.indexOf('--') + 1);
       return {
         stdout: JSON.stringify(
-          ids.map((id) => ({ Id: id, Config: { Labels: images.get(id) }, RepoTags: [] })),
+          ids
+            .filter((id) => images.has(id))
+            .map((id) => ({ Id: id, Config: { Labels: images.get(id) }, RepoTags: [] })),
         ),
       };
     }
@@ -696,7 +698,7 @@ describe('DeploymentManager images', () => {
     imageDaemon(fake, images);
     await mkdir(join(root, 'apps', appId), { recursive: true });
     await writeRecord(new Workspace(root).imageRecordPath(appId), [
-      { deploymentId, imageIds: [id] },
+      { deploymentId, imageIds: [id], names: [] },
     ]);
     return images;
   }
@@ -724,7 +726,7 @@ describe('DeploymentManager images', () => {
       fake.calls.findIndex((c) => c.args.includes('build')),
     );
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('a'), imageId('b')] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('a'), imageId('b')], names: [] },
     ]);
     expect(results()[0]?.payload.outcome).toBe('succeeded');
   });
@@ -739,7 +741,7 @@ describe('DeploymentManager images', () => {
     await settled(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('failed');
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('c')] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('c')], names: [] },
     ]);
   });
 
@@ -780,8 +782,8 @@ describe('DeploymentManager images', () => {
     const kept = generateId('dep');
     const images = await seed(app.id, old, imageId('d'), fake);
     await writeRecord(new Workspace(root).imageRecordPath(app.id), [
-      { deploymentId: old, imageIds: [imageId('d')] },
-      { deploymentId: kept, imageIds: [imageId('e')] },
+      { deploymentId: old, imageIds: [imageId('d')], names: [] },
+      { deploymentId: kept, imageIds: [imageId('e')], names: [] },
     ]);
     images.set(imageId('e'), { 'launchway.app': app.id, 'launchway.deployment': kept });
     const job = payload({ app, retention: retention([kept]) });
@@ -794,7 +796,9 @@ describe('DeploymentManager images', () => {
       fake.calls.findIndex((c) => c.args.includes('build')),
     );
     expect([...images.keys()]).toEqual([imageId('e')]);
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: kept, imageIds: [imageId('e')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: kept, imageIds: [imageId('e')], names: [] },
+    ]);
     const lines = logLines();
     const beforeBuild = lines.slice(0, lines.indexOf('#1 building'));
     expect(beforeBuild.filter((line) => line.startsWith('image cleanup: removed'))).toHaveLength(1);
@@ -826,7 +830,9 @@ describe('DeploymentManager images', () => {
     await settled(app.id);
     expect(results()[0]?.payload.outcome).toBe('succeeded');
     expect(imageCalls(fake, 'rm')).toEqual([]);
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('f')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('f')], names: [] },
+    ]);
   });
 
   it('stop during the before phase ends the deployment as cancelled with one result and leaves its folder unprepared', async () => {
@@ -861,7 +867,11 @@ describe('DeploymentManager images', () => {
     await mkdir(join(root, 'apps', appId), { recursive: true });
     await writeRecord(
       new Workspace(root).imageRecordPath(appId),
-      ids.map((id, index) => ({ deploymentId: id, imageIds: [imageId(String(index + 1))] })),
+      ids.map((id, index) => ({
+        deploymentId: id,
+        imageIds: [imageId(String(index + 1))],
+        names: [],
+      })),
     );
     return images;
   }
@@ -902,7 +912,7 @@ describe('DeploymentManager images', () => {
     await mkdir(join(root, 'apps', app.id), { recursive: true });
     await writeRecord(
       new Workspace(root).imageRecordPath(app.id),
-      ids.map((id, i) => ({ deploymentId: id, imageIds: [sha(i + 1)] })),
+      ids.map((id, i) => ({ deploymentId: id, imageIds: [sha(i + 1)], names: [] })),
     );
     manager(fake).deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
     await waitFor(() => results().length === 1);
@@ -921,8 +931,8 @@ describe('DeploymentManager images', () => {
     await seedMany(app.id, [old], fake);
     const base = fake.on.image;
     fake.on.image = (call) => {
-      // The listing takes longer than the phase's budget.
-      if (call.args.includes('--all')) vi.setSystemTime(Date.now() + 45_001);
+      // The inspect takes longer than the phase's budget.
+      if (call.args[1] === 'inspect') vi.setSystemTime(Date.now() + 45_001);
       return base?.(call) ?? {};
     };
     manager(fake).deploy('req-1', payload({ app, retention: { keep: 1, keepDeploymentIds: [] } }));
@@ -932,7 +942,9 @@ describe('DeploymentManager images', () => {
     expect(imageCalls(fake, 'rm')).toEqual([]);
     expect(infoLines()).toHaveLength(2);
     for (const line of infoLines()) expect(line).toContain('stopped at the time limit');
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
   });
 
   it('does not run the after phase after a failed or a cancelled deployment', async () => {
@@ -956,7 +968,9 @@ describe('DeploymentManager images', () => {
       expect(results()[0]?.payload.outcome).toBe(how);
       expect(imageCalls(fake, 'rm')).toEqual([]);
       expect(infoLines()).toEqual([]);
-      expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
+      expect(await recordOf(app.id)).toEqual([
+        { deploymentId: old, imageIds: [imageId('1')], names: [] },
+      ]);
     }
   });
 
@@ -974,7 +988,9 @@ describe('DeploymentManager images', () => {
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
     expect(imageCalls(fake, 'rm')).toHaveLength(1);
     expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
   });
 
   it('a runner that rejects in the after phase sends no second result', async () => {
@@ -994,7 +1010,9 @@ describe('DeploymentManager images', () => {
     expect(imageCalls(fake, 'ls').filter((c) => c.args.includes('--all'))).toHaveLength(1);
     expect(logLines().filter((line) => line.startsWith('image cleanup warning:'))).toHaveLength(1);
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
   });
 
   it('writes exactly one info line after a successful deployment', async () => {
@@ -1033,7 +1051,9 @@ describe('DeploymentManager images', () => {
     await waitFor(() => results().length === 1 && imageCalls(fake, 'rm').length === 1);
     await deployments.cancelApp(app.id);
     expect(results()).toHaveLength(1);
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
   });
 
   it('shutdown aborts a running after phase', async () => {
@@ -1043,7 +1063,9 @@ describe('DeploymentManager images', () => {
     await waitFor(() => results().length === 1 && imageCalls(fake, 'rm').length === 1);
     await deployments.shutdown(60_000);
     expect(results().map((m) => m.payload.outcome)).toEqual(['succeeded']);
-    expect(await recordOf(app.id)).toEqual([{ deploymentId: old, imageIds: [imageId('1')] }]);
+    expect(await recordOf(app.id)).toEqual([
+      { deploymentId: old, imageIds: [imageId('1')], names: [] },
+    ]);
   });
 
   it('stop after a successful build still records its images', async () => {
@@ -1059,7 +1081,7 @@ describe('DeploymentManager images', () => {
     await deployments.cancelApp(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('cancelled');
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('a')] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [] },
     ]);
   });
 
@@ -1076,7 +1098,7 @@ describe('DeploymentManager images', () => {
     await deployments.cancelApp(job.app.id);
     expect(results()[0]?.payload.outcome).toBe('cancelled');
     expect(await recordOf(job.app.id)).toEqual([
-      { deploymentId: job.deploymentId, imageIds: [imageId('a')] },
+      { deploymentId: job.deploymentId, imageIds: [imageId('a')], names: [] },
     ]);
   });
 

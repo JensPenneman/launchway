@@ -10,11 +10,14 @@ import type { Runner, RunResult } from './exec.js';
  *
  * The record is one JSON file per agent app id. Only ids that the agent recorded right after a
  * build of that app are ever removed; removal goes by id, one per call, never forced, and looks at
- * every id again first. A failure here is reported to the caller as a warning, never thrown.
+ * every id again first: an id is removed only while every name it carries is one its build gave it.
+ * A failure here is reported to the caller as a warning, never thrown.
  */
 
 export const MAX_RECORD_ENTRIES = 100;
 export const MAX_IDS_PER_ENTRY = 50;
+export const MAX_NAMES_PER_ENTRY = 50;
+const MAX_NAME_LENGTH = 256;
 /** Limits of the phase after a deployment (and before a build). */
 export const DEPLOY_PHASE = { cap: 25, budgetMs: 45_000 } as const;
 /** Limits of the removal when a preview closes. */
@@ -22,7 +25,7 @@ export const CLOSE_PHASE = { cap: 100, budgetMs: 30_000 } as const;
 /** One command gets at most this long, and never starts with less than `MIN_COMMAND_MS` left. */
 export const COMMAND_TIMEOUT_MS = 15_000;
 export const MIN_COMMAND_MS = 2_000;
-/** Time the listing right after a build gets, independent of Stop, cancel and shutdown. */
+/** Time the recording right after a build gets, independent of Stop, cancel and shutdown. */
 export const RECORD_TIMEOUT_MS = 10_000;
 export const IMAGE_ID_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
@@ -32,6 +35,8 @@ const INSPECT_BYTES = 16 * 1024 * 1024;
 export interface RecordEntry {
   deploymentId: string;
   imageIds: string[];
+  /** The names the build gave its images. Only ever compared, never passed to a command. */
+  names: string[];
 }
 
 export interface RecordRead {
@@ -46,6 +51,7 @@ const RecordFile = z.object({
     z.object({
       deploymentId: z.string().min(1),
       imageIds: z.array(z.string().regex(IMAGE_ID_PATTERN)),
+      names: z.array(z.string().min(1).max(MAX_NAME_LENGTH)).max(MAX_NAMES_PER_ENTRY).default([]),
     }),
   ),
 });
@@ -89,20 +95,26 @@ export interface AppendResult {
 }
 
 /**
- * Merges the ids of a build into the deployment's entry: deduped, at most 50 ids per entry and 100
- * entries (the oldest, by deployment id, are dropped, so their images are never removed).
+ * Merges the ids and names of a build into the deployment's entry: deduped, at most 50 of each per
+ * entry and 100 entries (the oldest, by deployment id, are dropped, so their images are never
+ * removed).
  */
 export function appendBuilt(
   entries: readonly RecordEntry[],
   deploymentId: string,
   ids: readonly string[],
+  names: readonly string[] = [],
 ): AppendResult {
   const warnings: string[] = [];
   const valid = ids.filter((id) => IMAGE_ID_PATTERN.test(id));
-  const next = entries.map((entry) => ({ ...entry, imageIds: [...entry.imageIds] }));
+  const next = entries.map((entry) => ({
+    ...entry,
+    imageIds: [...entry.imageIds],
+    names: [...entry.names],
+  }));
   let entry = next.find((candidate) => candidate.deploymentId === deploymentId);
   if (!entry) {
-    entry = { deploymentId, imageIds: [] };
+    entry = { deploymentId, imageIds: [], names: [] };
     next.push(entry);
   }
   const merged = [...new Set([...entry.imageIds, ...valid])];
@@ -112,6 +124,15 @@ export function appendBuilt(
     );
   }
   entry.imageIds = merged.slice(0, MAX_IDS_PER_ENTRY);
+  // A name too long for the record is left out: its image then stays as one named otherwise.
+  const fitting = names.filter((name) => name.length > 0 && name.length <= MAX_NAME_LENGTH);
+  const mergedNames = [...new Set([...entry.names, ...fitting])];
+  if (mergedNames.length > MAX_NAMES_PER_ENTRY) {
+    warnings.push(
+      `more than ${MAX_NAMES_PER_ENTRY} names recorded for one deployment; extra ignored`,
+    );
+  }
+  entry.names = mergedNames.slice(0, MAX_NAMES_PER_ENTRY);
   next.sort((a, b) =>
     a.deploymentId < b.deploymentId ? -1 : a.deploymentId > b.deploymentId ? 1 : 0,
   );
@@ -145,9 +166,10 @@ export function parseIds(stdout: string): string[] {
 }
 
 /**
- * Records the images a deployment's build produced: lists them (on the listing's own timeout,
- * independent of the job's signal) and merges them into the app's record. Never throws; returns
- * the warnings.
+ * Records the images a deployment's build produced and the names it gave them: lists the ids,
+ * inspects them for their names (both calls within one deadline, independent of the job's signal)
+ * and merges them into the app's record. The ids are recorded also when the names cannot be read.
+ * Never throws; returns the warnings.
  */
 export async function recordBuilt(
   run: Runner,
@@ -155,6 +177,7 @@ export async function recordBuilt(
   appId: string,
   deploymentId: string,
 ): Promise<string[]> {
+  const deadline = Date.now() + RECORD_TIMEOUT_MS;
   try {
     const result = await run('docker', recordArgs(appId, deploymentId), {
       timeoutMs: RECORD_TIMEOUT_MS,
@@ -165,13 +188,40 @@ export async function recordBuilt(
     }
     const ids = parseIds(result.stdout);
     if (ids.length === 0) return [];
+    const found = await readBuilt(run, ids, deadline - Date.now());
+    const unread = ids.filter((id) => !found.has(id)).length;
+    const names = ids.flatMap((id) => found.get(id)?.tags ?? []);
     const record = await readRecord(path);
-    const next = appendBuilt(record.entries, deploymentId, ids);
+    const next = appendBuilt(record.entries, deploymentId, ids, names);
     await writeRecord(path, next.entries);
-    return [...(record.problem ? [record.problem] : []), ...next.warnings];
+    return [
+      ...(record.problem ? [record.problem] : []),
+      ...(unread > 0
+        ? [
+            `the names of ${unread} recorded images could not be read; each is removed only while it carries no name`,
+          ]
+        : []),
+      ...next.warnings,
+    ];
   } catch (error) {
     return [`the built images could not be recorded (${errorText(error)})`];
   }
+}
+
+/** The built images an inspect returns within the time left; none when it cannot run. */
+async function readBuilt(
+  run: Runner,
+  ids: readonly string[],
+  leftMs: number,
+): Promise<Map<string, Inspected>> {
+  if (leftMs < MIN_COMMAND_MS) return new Map();
+  const result = await tryRun(() =>
+    run('docker', ['image', 'inspect', '--', ...ids], {
+      timeoutMs: leftMs,
+      captureStdoutBytes: INSPECT_BYTES,
+    }),
+  );
+  return result ? parseInspect(result.stdout) : new Map();
 }
 
 export interface PlannedRemoval {
@@ -247,7 +297,7 @@ type Outcome = 'removed' | 'inUse' | 'gone' | 'stillTagged' | 'unknown';
 
 interface Inspected {
   labels: Record<string, string>;
-  tags: number;
+  tags: string[];
 }
 
 class Stop extends Error {
@@ -259,9 +309,10 @@ class Stop extends Error {
 }
 
 /**
- * Removes the planned images by state, not by the daemon's wording: one listing, one batch inspect,
- * one `rm` per verified id, and after a refusal one second look (listing and containers). Nothing
- * is forced and nothing throws; what was not seen removed or gone stays in the returned record.
+ * Removes the planned images by state, not by the daemon's wording: one inspect of the planned ids,
+ * one `rm` per verified id, and after a refusal one second look (inspect and containers). An id is
+ * gone only when the engine answered and an inspect of that very id did not return it. Nothing is
+ * forced and nothing throws; what was not seen removed or gone stays in the returned record.
  */
 export async function removeRecorded(
   ctx: RemovalContext,
@@ -304,42 +355,41 @@ export async function removeRecorded(
 
   if (plan.length === 0) return finish();
 
+  const namesOf = new Map(ctx.entries.map((entry) => [entry.deploymentId, new Set(entry.names)]));
+  const warn = (id: string, text: string) => warnings.push(`image ${shortId(id)} ${text}`);
+
   try {
-    // 1. What exists. Only a listing that answered can make an id gone.
-    const listing = await tryRun(() =>
-      docker(['image', 'ls', '--all', '--quiet', '--no-trunc'], LISTING_BYTES),
+    // 1. One inspect of every planned id; a listing only when it left one out.
+    const first = await look(
+      docker,
+      plan.map((item) => item.imageId),
     );
-    if (listing?.code !== 0) {
-      warnings.push('the image listing failed; nothing was removed');
+    if (!first.answered) {
+      warnings.push('the engine did not answer; nothing was removed');
       return finish();
     }
-    const existing = new Set(parseIds(listing.stdout));
-    const present: PlannedRemoval[] = [];
-    for (const item of plan) {
-      if (existing.has(item.imageId)) present.push(item);
-      else settle(item.imageId, 'gone');
-    }
-    if (present.length === 0) return finish();
 
-    // 2. One batch inspect, parsed whatever the exit code.
-    const inspectResult = await tryRun(() =>
-      docker(['image', 'inspect', '--', ...present.map((item) => item.imageId)], INSPECT_BYTES),
-    );
-    const inspected = inspectResult
-      ? parseInspect(inspectResult.stdout)
-      : new Map<string, Inspected>();
+    // 2. Judge each id by what the inspect returned.
     const verified: PlannedRemoval[] = [];
-    for (const item of present) {
-      const found = inspected.get(item.imageId);
+    for (const item of plan) {
+      const found = first.found.get(item.imageId);
+      const names = namesOf.get(item.deploymentId);
       if (!found) {
-        warnings.push(`image ${shortId(item.imageId)} was not returned by inspect; kept`);
+        if (!first.listed.has(item.imageId)) {
+          settle(item.imageId, 'gone');
+          continue;
+        }
+        warn(item.imageId, 'is listed but inspect did not return it; kept');
         settle(item.imageId, 'unknown');
       } else if (
         found.labels[LAUNCHWAY_LABELS.app] !== ctx.appId ||
         found.labels[LAUNCHWAY_LABELS.deployment] !== item.deploymentId
       ) {
-        warnings.push(`image ${shortId(item.imageId)} does not match its record entry; kept`);
+        warn(item.imageId, 'does not match its record entry; kept');
         settle(item.imageId, 'unknown');
+      } else if (found.tags.some((tag) => !names?.has(tag))) {
+        warn(item.imageId, 'carries a name its build did not give it; kept');
+        settle(item.imageId, 'stillTagged');
       } else {
         verified.push(item);
       }
@@ -363,15 +413,33 @@ export async function removeRecorded(
 
     // 4. One second look for the refused ids.
     if (refused.length > 0) {
-      const look = await secondLook(docker);
-      for (const item of refused) {
-        const outcome = decide(item.imageId, look, inspected);
-        if (outcome === 'stillTagged' || outcome === 'unknown') {
-          warnings.push(
-            `image ${shortId(item.imageId)} could not be removed and is not in use; kept`,
-          );
+      const second = await look(
+        docker,
+        refused.map((item) => item.imageId),
+      );
+      const used = second.answered ? await usedImages(docker) : undefined;
+      for (const { imageId } of refused) {
+        const found = second.found.get(imageId);
+        if (!second.answered) {
+          warn(imageId, 'could not be removed or looked at again; kept');
+          settle(imageId, 'unknown');
+        } else if (!found && !second.listed.has(imageId)) {
+          settle(imageId, 'gone');
+        } else if (!found) {
+          warn(imageId, 'is listed but inspect did not return it; kept');
+          settle(imageId, 'unknown');
+        } else if (!used) {
+          warn(imageId, 'could not be removed and the containers could not be read; kept');
+          settle(imageId, 'unknown');
+        } else if (used.has(imageId)) {
+          settle(imageId, 'inUse');
+        } else if (found.tags.length > 1) {
+          warn(imageId, 'still carries names in more than one repository; kept');
+          settle(imageId, 'stillTagged');
+        } else {
+          warn(imageId, 'could not be removed and is not in use; kept');
+          settle(imageId, 'unknown');
         }
-        settle(item.imageId, outcome);
       }
     }
   } catch (error) {
@@ -382,53 +450,57 @@ export async function removeRecorded(
   return finish();
 }
 
-interface SecondLook {
-  existing: Set<string>;
-  used: Set<string>;
+type Docker = (args: string[], capture: number) => Promise<RunResult>;
+
+interface Look {
+  /** The asked ids the inspect returned. */
+  found: Map<string, Inspected>;
+  /** The image listing, read only when the inspect left an id out. */
+  listed: Set<string>;
+  /** Whether the engine answered: without that, nothing counts as gone. */
+  answered: boolean;
 }
 
-/** The listing and the containers' images; undefined when any of the three calls cannot answer. */
-async function secondLook(
-  docker: (args: string[], capture: number) => Promise<RunResult>,
-): Promise<SecondLook | undefined> {
+/** One inspect of the ids, read whatever its exit code, and a listing when it did not answer all. */
+async function look(docker: Docker, ids: readonly string[]): Promise<Look> {
+  const inspect = await tryRun(() => docker(['image', 'inspect', '--', ...ids], INSPECT_BYTES));
+  const all = inspect ? parseInspect(inspect.stdout) : new Map<string, Inspected>();
+  const found = new Map<string, Inspected>();
+  for (const id of ids) {
+    const image = all.get(id);
+    if (image) found.set(id, image);
+  }
+  if (inspect?.code === 0 && !inspect.timedOut && ids.every((id) => found.has(id))) {
+    return { found, listed: new Set(), answered: true };
+  }
   const listing = await tryRun(() =>
     docker(['image', 'ls', '--all', '--quiet', '--no-trunc'], LISTING_BYTES),
   );
-  if (listing?.code !== 0) return undefined;
+  const answered = listing?.code === 0 && !listing.timedOut;
+  return { found, listed: new Set(answered ? parseIds(listing.stdout) : []), answered };
+}
+
+/** The image ids of the containers of every state; undefined when they cannot be listed. */
+async function usedImages(docker: Docker): Promise<Set<string> | undefined> {
   const containers = await tryRun(() =>
     docker(['container', 'ls', '--all', '--quiet', '--no-trunc'], LISTING_BYTES),
   );
-  if (containers?.code !== 0) return undefined;
+  if (containers?.code !== 0 || containers.timedOut) return undefined;
   const ids = containers.stdout
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => /^[0-9a-f]{64}$/.test(line));
   const used = new Set<string>();
-  if (ids.length > 0) {
-    const inspect = await tryRun(() =>
-      docker(
-        ['container', 'inspect', '--format', '{{.Id}} {{.Image}}', '--', ...ids],
-        LISTING_BYTES,
-      ),
-    );
-    if (inspect?.code !== 0) return undefined;
-    for (const line of inspect.stdout.split('\n')) {
-      const image = line.trim().split(' ')[1];
-      if (image) used.add(image);
-    }
+  if (ids.length === 0) return used;
+  // A container that vanished since the listing fails the call; the other lines still count.
+  const inspect = await tryRun(() =>
+    docker(['container', 'inspect', '--format', '{{.Id}} {{.Image}}', '--', ...ids], LISTING_BYTES),
+  );
+  for (const line of inspect?.stdout.split('\n') ?? []) {
+    const image = line.trim().split(' ')[1];
+    if (image) used.add(image);
   }
-  return { existing: new Set(parseIds(listing.stdout)), used };
-}
-
-function decide(
-  id: string,
-  look: SecondLook | undefined,
-  inspected: Map<string, Inspected>,
-): Outcome {
-  if (!look) return 'unknown';
-  if (!look.existing.has(id)) return 'gone';
-  if (look.used.has(id)) return 'inUse';
-  return (inspected.get(id)?.tags ?? 0) > 1 ? 'stillTagged' : 'unknown';
+  return used;
 }
 
 /** Runs a call; a rejection (the program could not start) is a failed call, not an exception. */
@@ -462,7 +534,10 @@ function parseInspect(stdout: string): Map<string, Inspected> {
         if (typeof value === 'string') labels[key] = value;
       }
     }
-    found.set(id, { labels, tags: Array.isArray(tags) ? tags.length : 0 });
+    const names = Array.isArray(tags)
+      ? tags.filter((tag): tag is string => typeof tag === 'string')
+      : [];
+    found.set(id, { labels, tags: names });
   }
   return found;
 }

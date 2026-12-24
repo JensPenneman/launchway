@@ -32,6 +32,7 @@ import {
   parseIds,
   planRemovals,
   RECORD_TIMEOUT_MS,
+  type RemovalResult,
   readRecord,
   recordArgs,
   removeRecorded,
@@ -196,6 +197,8 @@ export class DeploymentManager {
   readonly #run: Runner;
   readonly #jobs = new Map<DeploymentId, Job>();
   readonly #tails = new Map<string, Promise<void>>();
+  /** Stop handle of the image cleanup, per agent app id, for the lifetime of a run. */
+  readonly #cleanups = new Map<string, AbortController>();
   readonly #builds: Semaphore;
   readonly #pulls: Semaphore;
   #shuttingDown = false;
@@ -274,6 +277,7 @@ export class DeploymentManager {
 
   /** Cancels everything queued or running for an app and waits until its queue is idle. */
   async cancelApp(appId: string): Promise<void> {
+    this.#cleanups.get(appId)?.abort();
     for (const job of [...this.#jobs.values()]) {
       if (job.payload.app.id === appId) this.cancel(job.payload.deploymentId);
     }
@@ -288,6 +292,7 @@ export class DeploymentManager {
   /** Lets running deployments finish within `graceMs`, then fails them; queued ones fail now. */
   async shutdown(graceMs: number): Promise<void> {
     this.#shuttingDown = true;
+    for (const cleanup of this.#cleanups.values()) cleanup.abort();
     for (const job of [...this.#jobs.values()]) {
       if (job.state === 'queued') this.cancel(job.payload.deploymentId, 'shutdown');
     }
@@ -322,11 +327,27 @@ export class DeploymentManager {
   async #execute(job: Job): Promise<void> {
     if (job.cancelled) return;
     job.state = 'running';
+    // The cleanup stops with the job, never the other way round.
+    const cleanup = new AbortController();
+    const stopCleanup = () => cleanup.abort();
+    job.controller.signal.addEventListener('abort', stopCleanup, { once: true });
+    this.#cleanups.set(job.payload.app.id, cleanup);
     try {
-      await new DeploymentRun(job, this.#options, this.#run, this.#builds, this.#pulls).run();
+      await new DeploymentRun(
+        job,
+        this.#options,
+        this.#run,
+        this.#builds,
+        this.#pulls,
+        cleanup.signal,
+      ).run();
     } catch (error) {
       this.#log.error({ err: error, deploymentId: job.payload.deploymentId }, 'deployment crashed');
     } finally {
+      job.controller.signal.removeEventListener('abort', stopCleanup);
+      if (this.#cleanups.get(job.payload.app.id) === cleanup) {
+        this.#cleanups.delete(job.payload.app.id);
+      }
       this.#forget(job);
     }
   }
@@ -379,6 +400,8 @@ class DeploymentRun {
   readonly #run: Runner;
   readonly #builds: Semaphore;
   readonly #pulls: Semaphore;
+  /** Aborts when the app is stopped or removed, or the agent shuts down; the job's signal feeds it. */
+  readonly #cleanupSignal: AbortSignal;
   readonly #log: Logger;
   readonly #secrets: string[];
   readonly #tail = new Tail<string>(15);
@@ -390,8 +413,10 @@ class DeploymentRun {
     run: Runner,
     builds: Semaphore,
     pulls: Semaphore,
+    cleanupSignal: AbortSignal,
   ) {
     this.#job = job;
+    this.#cleanupSignal = cleanupSignal;
     this.#payload = job.payload;
     this.#options = options;
     this.#run = run;
@@ -420,6 +445,7 @@ class DeploymentRun {
     const workspace = this.#options.workspace;
     this.#log.info('deployment started');
     let dir: string | undefined;
+    let succeeded = false;
     const retention = this.#readRetention();
     try {
       if (retention) await this.#cleanBefore(retention);
@@ -433,10 +459,12 @@ class DeploymentRun {
         type: 'deployment.result',
         payload: { deploymentId, outcome: 'succeeded', services },
       });
+      succeeded = true;
       this.#log.info({ services: services.length }, 'deployment succeeded');
     } catch (error) {
       this.#fail(error);
     } finally {
+      if (succeeded && retention) await this.#cleanAfter(retention);
       this.#batcher.flush();
       try {
         const pruned = await workspace.prune(app.id, this.#options.keepCheckouts ?? 2, [
@@ -487,7 +515,7 @@ class DeploymentRun {
       const result = await removeRecorded(
         { run: this.#imageRunner, appId: app.id, entries: record.entries },
         plan,
-        { signal: this.#signal, ...DEPLOY_PHASE },
+        { signal: this.#cleanupSignal, ...DEPLOY_PHASE },
       );
       await writeRecord(path, result.entries);
       this.#system(
@@ -501,6 +529,42 @@ class DeploymentRun {
     } catch (error) {
       this.#log.warn({ err: error }, 'image cleanup before the build failed');
       this.#warn([`the cleanup before the build failed (${errorText(error)})`]);
+    }
+  }
+
+  /**
+   * After a success: removes the recorded images of older deployments, keeping this one and the
+   * newest keep-1 listed ones, and writes the one info line. It never fails the deployment and
+   * sends no result.
+   */
+  async #cleanAfter(retention: DeployRetention): Promise<void> {
+    const { deploymentId, app } = this.#payload;
+    try {
+      const path = this.#options.workspace.imageRecordPath(app.id);
+      const record = await readRecord(path);
+      const keepIds = [...retention.keepDeploymentIds]
+        .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
+        .slice(0, retention.keep - 1);
+      const plan = planRemovals(record.entries, keepIds, deploymentId, DEPLOY_PHASE.cap);
+      let result: RemovalResult = {
+        counts: { removed: 0, inUse: 0, gone: 0, stillTagged: 0, unknown: 0 },
+        entries: record.entries,
+        warnings: [],
+      };
+      if (plan.length > 0) {
+        result = await removeRecorded(
+          { run: this.#imageRunner, appId: app.id, entries: record.entries },
+          plan,
+          { signal: this.#cleanupSignal, ...DEPLOY_PHASE },
+        );
+        await writeRecord(path, result.entries);
+      }
+      const recorded = record.entries.find((e) => e.deploymentId === deploymentId)?.imageIds.length;
+      this.#system(summaryLine({ recorded: recorded ?? 0, result, keeping: keepIds.length + 1 }));
+      this.#warn([...(record.problem ? [record.problem] : []), ...result.warnings]);
+    } catch (error) {
+      this.#log.warn({ err: error }, 'image cleanup after the deployment failed');
+      this.#warn([`the cleanup after the deployment failed (${errorText(error)})`]);
     }
   }
 

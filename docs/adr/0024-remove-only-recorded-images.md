@@ -8,15 +8,16 @@ Accepted
 
 ## Context
 
-Every deployment builds images on its node, and until now nothing removed
-them, so the disk of a node fills with old builds. A rollback rebuilds an
-older deployment, and the build cache makes that fast; kept images are not what
-a rollback needs. Removal is risky for three reasons.
-A label or a name does not say who built an image: any build can carry a
-label, and a pulled or committed image can share a name with an app. A
-container may use an image at any moment, also one Launchway does not run. The
-daemon refuses to remove such an image only when the removal is not forced, so
-the removal must never be forced.
+Every deployment builds images on its node, and until now nothing removed them,
+so the disk of a node fills with old builds. A rollback rebuilds an older
+deployment, and the build cache makes that fast; kept images are not what a
+rollback needs. Removal is risky for three reasons. A label or a name does not
+say who built an image: any build can carry a label, and a pulled or committed
+image can share a name with an app. A container may use an image at any moment,
+also one Launchway does not run. The daemon refuses to remove the image a
+container runs from only when the removal is not forced, so the removal must
+never be forced. It does not refuse to remove an image that a container only
+mounts, so the node has to read the containers itself.
 
 ## Decision
 
@@ -28,17 +29,19 @@ the removal must never be forced.
    and `build.tags`. Recording runs whatever the deploy message holds, also
    after a Stop that follows a finished build.
 2. **Removal only of recorded ids.** The planner plans ids from that record,
-   never by label, name or pattern. Each id is removed with `docker image rm
-   --no-prune`, one per call, never forced, never pruning untagged parents.
-   Each phase looks at an id again before it removes it. An id counts as gone
-   only when the engine answered and an inspect of that very id did not return
-   it, never from a listing alone or from an error message. An id is removed
-   only while every name it carries, by tag or by digest, is one its own build
-   gave it, which is checked again right before its removal, and only when no
-   container runs from it or mounts it. When the containers cannot be read,
-   nothing is removed. A refused removal is looked at again: in use when a
-   container of any state has that id as its own image, otherwise it stays with
-   a warning.
+   never by label, name or pattern. Each id is removed with
+   `docker image rm --no-prune`, one per call, never forced, never pruning
+   untagged parents. Each phase looks at an id again before it removes it. An
+   id counts as gone only when the engine answered and an inspect of that very
+   id did not return it, never from a listing alone or from an error message.
+   An id is removed only while every name it carries, by tag or by digest, is
+   one its own build gave it, which is checked again right before its removal,
+   and only when no container runs from it or mounts it, as far as these two
+   looks can tell (the limits are under Consequences). A digest reference in
+   the repository of a name the build gave counts as the build's own. When the
+   containers cannot be read, nothing is removed. A refused removal is looked
+   at again: in use when a container of any state has that id as its own image,
+   otherwise it stays with a warning.
 3. **The kept number spares the newest deployments.** Each deploy message of a
    production deployment carries the kept number and the newest successful
    production deployments of the app on that node. Their ids and the current
@@ -88,6 +91,19 @@ the removal must never be forced.
 - The rules hold on both image stores. On the classic store Launchway removes
   older builds itself; on the containerd store the engine may have removed them
   already, and Launchway records them as gone.
-- A container that mounts an image through a name its build did not give, and
-  that has since moved to another image, is not recognised: the engine reports
-  only the name.
+- Three narrow moments are accepted. A container that mounts an image through a
+  name its build did not give, and that has since moved to another image, is
+  not recognised: the engine reports only the name. A container that starts to
+  mount an image after the containers were read in a removal step is not seen.
+  In both cases the image can be removed although it is mounted. A name given to
+  an image between the last look at it and its removal is not seen either.
+- A digest reference in the repository of a name the build gave does not keep an
+  image.
+- When two services of an app build under the same image name, only one of the
+  two builds keeps it. On the classic store the other stays as an unnamed image
+  that Launchway never removes; the engine's own cleanup of unnamed images
+  (`docker image prune`) is the operator's means. On the containerd store the
+  engine drops that build itself.
+- An app that sets `COMPOSE_COMPATIBILITY` gets default image names with `_`,
+  which are not recognised: the images of its services without an `image` name
+  stay, with a warning.

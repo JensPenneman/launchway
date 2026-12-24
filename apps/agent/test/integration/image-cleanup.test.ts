@@ -26,7 +26,10 @@ import { readRecord } from '../../src/runtime/image-cleanup.js';
 
 /**
  * Proof of the image cleanup against a real daemon, on the classic and on the containerd image
- * store. It deletes images, so it only runs on a throwaway GitHub-hosted runner, and only when the
+ * store. Every case asserts the same on both. The stores differ in what they do with an image whose
+ * name moves to a newer build (the classic store keeps it unnamed, the containerd store may drop
+ * it), so the cases that need an older image to stay use `compose.named.yaml`, which names each
+ * build per deployment. It deletes images, so it only runs on a throwaway GitHub-hosted runner, and only when the
  * `image-cleanup` CI job opts in. The `integration` job skips the whole file.
  */
 
@@ -104,10 +107,20 @@ const COMPOSE = `services:
 
 const DOCKERFILE = `FROM ${BUILD_BASE}\nRUN echo built > /built\nCMD ["sleep", "3600"]\n`;
 
+/** The same services, with each build named per deployment, so that older images keep a name. */
+const COMPOSE_NAMED = COMPOSE.replace(
+  '    build: ./web\n',
+  `    build: ./web\n    image: launchway-it-\${LAUNCHWAY_APP_ID}-web:\${LAUNCHWAY_DEPLOYMENT_ID}\n`,
+).replace(
+  '  worker:\n',
+  `  worker:\n    image: launchway-it-\${LAUNCHWAY_APP_ID}-worker:\${LAUNCHWAY_DEPLOYMENT_ID}\n`,
+);
+
 async function createFixtureRepository(): Promise<void> {
   const src = join(tmp, 'src');
   await mkdir(join(src, 'web'), { recursive: true });
   await writeFile(join(src, 'compose.yaml'), COMPOSE);
+  await writeFile(join(src, 'compose.named.yaml'), COMPOSE_NAMED);
   await writeFile(join(src, 'web', 'Dockerfile'), DOCKERFILE);
   await git(src, 'init', '--quiet', '--initial-branch', 'main');
   await git(src, 'add', '.');
@@ -140,10 +153,16 @@ async function buildOutside(appId: string, deploymentId: string): Promise<string
   return docker('image', 'inspect', '--format', '{{.Id}}', tag);
 }
 
-async function imageIds(): Promise<Set<string>> {
-  const out = await docker('image', 'ls', '--all', '--quiet', '--no-trunc');
-  return new Set(out.split('\n').filter((line) => line.length > 0));
+/** Whether the engine has this very image; asked by its id, not read from a listing. */
+async function exists(id: string): Promise<boolean> {
+  return docker('image', 'inspect', '--format', '{{.Id}}', '--', id).then(
+    (out) => out === id,
+    () => false,
+  );
 }
+
+/** Which of the images exist, in the order given. */
+const existing = (ids: readonly string[]) => Promise.all(ids.map(exists));
 
 async function imageLabels(id: string): Promise<Record<string, string>> {
   const out = await docker('image', 'inspect', '--format', '{{json .Config.Labels}}', id);
@@ -286,6 +305,8 @@ interface Deployed {
 interface DeployOptions {
   deploymentId?: DeploymentId;
   retention?: unknown;
+  /** Default `compose.yaml`, whose builds take the default names. */
+  composeFile?: 'compose.yaml' | 'compose.named.yaml';
   /** Wait for the cleanup line after the result when a retention part is given. Default true. */
   waitForCleanup?: boolean;
 }
@@ -301,8 +322,9 @@ function sendDeploy(agent: Agent, app: TestApp, options: DeployOptions): Deploym
       commitSha,
       authorization: 'basic dGVzdDp0ZXN0LXRva2VuLXZhbHVl',
     },
-    build: { kind: 'compose', composeFiles: ['compose.yaml'] },
-    env: {},
+    build: { kind: 'compose', composeFiles: [options.composeFile ?? 'compose.yaml'] },
+    // The two platform variables the compose files read, as the server sends them.
+    env: { LAUNCHWAY_APP_ID: app.id, LAUNCHWAY_DEPLOYMENT_ID: deploymentId },
     routes: [],
     attach: [],
     network: { proxyNetwork, publishOnIp: '127.0.0.1' },
@@ -366,12 +388,31 @@ function holdingRunner(state: { held: boolean; aborted: boolean }): Runner {
   };
 }
 
+/** A runner that runs every command and keeps its arguments. */
+function recordingRunner(calls: string[][]): Runner {
+  return (command, args, options) => {
+    calls.push([command, ...args]);
+    return runProcess(command, args, options);
+  };
+}
+
 async function runningContainers(app: TestApp): Promise<string> {
   return docker('ps', '--quiet', '--filter', `label=com.docker.compose.project=${app.project}`);
 }
 
 const idsOf = (entries: { deploymentId: string; imageIds: string[] }[], deploymentId: string) =>
   entries.find((e) => e.deploymentId === deploymentId)?.imageIds ?? [];
+
+/** The recorded image of one service of a deployment. */
+async function imageOfService(ids: readonly string[], service: string): Promise<string> {
+  for (const id of ids) {
+    if ((await imageLabels(id))['launchway.service'] === service) return id;
+  }
+  throw new Error(`no recorded image of the service ${service}`);
+}
+
+const afterResultLine = (lines: LogLine[]) =>
+  cleanupLines(lines).find((l) => l.afterResult)?.line ?? '';
 
 async function forceRemove(id: string): Promise<void> {
   await exec('docker', ['image', 'rm', '--force', '--no-prune', '--', id]).catch(() => undefined);
@@ -444,7 +485,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
     /** The labels of the first deployment's images, read before the third deployment removes them. */
     let firstLabels: Record<string, string>[] = [];
     let first: Deployed;
-    let afterFirst: { deploymentId: string; imageIds: string[] }[];
+    let afterFirst: { deploymentId: string; imageIds: string[]; names: string[] }[];
     let afterThird: { deploymentId: string; imageIds: string[] }[];
     let second: Deployed;
     let third: Deployed;
@@ -457,15 +498,21 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       // The deployment id of the first deployment is known before it exists: R1 forges it.
       r1 = await buildOutside(other.id, firstId);
       sideId = await docker('image', 'inspect', '--format', '{{.Id}}', PULLED_IMAGE);
+      const composeFile = 'compose.named.yaml';
       first = await deploy(agent, app(), {
+        composeFile,
         deploymentId: firstId,
         retention: retentionFor(2, []),
       });
       afterFirst = await readEntries(agent, app());
       ids = [...idsOf(afterFirst, firstId)];
       firstLabels = await Promise.all(ids.map(imageLabels));
-      second = await deploy(agent, app(), { retention: retentionFor(2, [first.deploymentId]) });
+      second = await deploy(agent, app(), {
+        composeFile,
+        retention: retentionFor(2, [first.deploymentId]),
+      });
       third = await deploy(agent, app(), {
+        composeFile,
         retention: retentionFor(2, [second.deploymentId, first.deploymentId]),
       });
       afterThird = await readEntries(agent, app());
@@ -482,6 +529,11 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       expect(services.sort()).toEqual(['web', 'worker']);
       expect(afterFirst.map((e) => e.deploymentId)).toEqual([first.deploymentId]);
       for (const foreign of [sideId, x, r1]) expect(ids).not.toContain(foreign);
+      expect([...(afterFirst[0]?.names ?? [])].sort()).toEqual(
+        ['web', 'worker'].map(
+          (service) => `launchway-it-${app().id}-${service}:${first.deploymentId}`,
+        ),
+      );
     });
 
     it("the override's build labels win over the repository's, short and list form", async () => {
@@ -500,30 +552,63 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
     });
 
     it('only recorded ids are removed', async () => {
-      const present = await imageIds();
-      for (const id of ids) expect(present.has(id)).toBe(false);
-      expect(present.has(x)).toBe(true);
-      expect(present.has(r1)).toBe(true);
+      expect(await existing(ids)).toEqual([false, false]);
+      expect(await existing([x, r1])).toEqual([true, true]);
       expect(afterThird.map((e) => e.deploymentId)).not.toContain(first.deploymentId);
+      expect(afterResultLine(third.lines)).toContain(
+        'removed 2 of older deployments (0 in use, 0 gone, 0 still tagged, 0 unknown)',
+      );
     });
 
-    it('keeps the images of the kept number of deployments', async () => {
-      const present = await imageIds();
+    it('the newest deployments are spared', async () => {
       for (const deployed of [second, third]) {
         const recorded = idsOf(afterThird, deployed.deploymentId);
         expect(recorded).toHaveLength(2);
-        for (const id of recorded) expect(present.has(id)).toBe(true);
+        expect(await existing(recorded)).toEqual([true, true]);
       }
-      const line = cleanupLines(third.lines).find((l) => l.afterResult)?.line ?? '';
-      expect(line).toMatch(/removed 2 of older deployments/);
-      expect(line).toMatch(/spared: the newest 2 deployments/);
+      expect(afterResultLine(third.lines)).toMatch(/spared: the newest 2 deployments/);
     });
 
     it('a pulled image stays and is never recorded', async () => {
-      expect((await imageIds()).has(sideId)).toBe(true);
+      expect(await exists(sideId)).toBe(true);
       for (const entry of afterThird) expect(entry.imageIds).not.toContain(sideId);
       for (const entry of afterFirst) expect(entry.imageIds).not.toContain(sideId);
     });
+  });
+
+  describe('three deployments at keep 2, with builds that take the default names', () => {
+    it(
+      'an older default-named build leaves the node and the record whichever way the engine treats it',
+      async () => {
+        const agent = await startAgent();
+        const app = newApp();
+        const first = await deploy(agent, app, { retention: retentionFor(2, []) });
+        const firstIds = idsOf(await readEntries(agent, app), first.deploymentId);
+        expect(firstIds).toHaveLength(2);
+        const second = await deploy(agent, app, {
+          retention: retentionFor(2, [first.deploymentId]),
+        });
+        const third = await deploy(agent, app, {
+          retention: retentionFor(2, [second.deploymentId, first.deploymentId]),
+        });
+
+        expect(await existing(firstIds)).toEqual([false, false]);
+        const recorded = (await readEntries(agent, app)).map((e) => e.deploymentId);
+        expect(recorded).not.toContain(first.deploymentId);
+        expect(recorded).toContain(second.deploymentId);
+        // The platform removes them, or the engine dropped them already: the split is its own.
+        const counts = afterResultLine(third.lines).match(
+          /removed (\d+) of older deployments \(\d+ in use, (\d+) gone, \d+ still tagged, (\d+) unknown\)/,
+        );
+        expect(counts).not.toBeNull();
+        expect(Number(counts?.[1]) + Number(counts?.[2])).toBe(2);
+        expect(Number(counts?.[3])).toBe(0);
+        for (const deployed of [first, second, third]) {
+          expect(warningLines(deployed.lines)).toEqual([]);
+        }
+      },
+      LONG,
+    );
   });
 
   describe('a committed image', () => {
@@ -532,19 +617,24 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       async () => {
         const agent = await startAgent();
         const app = newApp();
-        const first = await deploy(agent, app, { retention: retentionFor(1, []) });
+        const composeFile = 'compose.named.yaml';
+        const first = await deploy(agent, app, { composeFile, retention: retentionFor(1, []) });
         counter += 1;
         const tag = `launchway-it-${suffix}-commit-${counter}:test`;
         ownTags.push(tag);
         await docker('commit', first.webContainerId, tag);
         const committed = await docker('image', 'inspect', '--format', '{{.Id}}', tag);
         // On the classic store the commit also makes the source image a parent, so its removal is
-        // refused and warned; only the committed image and a succeeded deployment are asserted.
+        // refused and warned; the containerd store removes it. Neither is asserted.
         const second = await deploy(agent, app, {
+          composeFile,
           retention: retentionFor(1, [first.deploymentId]),
         });
         expect(second.deploymentId).not.toBe(first.deploymentId);
-        expect((await imageIds()).has(committed)).toBe(true);
+        expect(await exists(committed)).toBe(true);
+        for (const entry of await readEntries(agent, app)) {
+          expect(entry.imageIds).not.toContain(committed);
+        }
       },
       LONG,
     );
@@ -561,38 +651,43 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
     let second: Deployed;
     let third: Deployed;
 
+    const composeFile = 'compose.named.yaml';
+
     beforeAll(async () => {
       agent = await startAgent();
-      first = await deploy(agent, app(), { retention: retentionFor(1, []) });
+      first = await deploy(agent, app(), { composeFile, retention: retentionFor(1, []) });
       const recorded = idsOf(await readEntries(agent, app()), first.deploymentId);
-      const byService = new Map<string, string>();
-      for (const id of recorded)
-        byService.set((await imageLabels(id))['launchway.service'] ?? '', id);
-      webId = byService.get('web') ?? '';
-      workerId = byService.get('worker') ?? '';
+      webId = await imageOfService(recorded, 'web');
+      workerId = await imageOfService(recorded, 'worker');
       stoppedName = `launchway-it-${suffix}-stopped`;
       runningName = `launchway-it-${suffix}-running`;
       containers.push(stoppedName, runningName);
       // S: created, never started. U: running, outside the platform.
       await docker('create', '--name', stoppedName, webId);
       await docker('run', '--detach', '--name', runningName, workerId, 'sleep', '3600');
-      second = await deploy(agent, app(), { retention: retentionFor(1, [first.deploymentId]) });
+      second = await deploy(agent, app(), {
+        composeFile,
+        retention: retentionFor(1, [first.deploymentId]),
+      });
     }, LONG);
 
     it('an image of a stopped container is refused quietly and removed once the container is gone', async () => {
-      const line = cleanupLines(second.lines).find((l) => l.afterResult)?.line ?? '';
+      const line = afterResultLine(second.lines);
       expect(line).toMatch(/\(2 in use, 0 gone, 0 still tagged, 0 unknown\)/);
       expect(warningLines(second.lines)).toEqual([]);
-      expect((await imageIds()).has(webId)).toBe(true);
+      expect(await exists(webId)).toBe(true);
 
       await docker('rm', '--force', stoppedName);
-      third = await deploy(agent, app(), { retention: retentionFor(1, [second.deploymentId]) });
-      expect((await imageIds()).has(webId)).toBe(false);
+      third = await deploy(agent, app(), {
+        composeFile,
+        retention: retentionFor(1, [second.deploymentId]),
+      });
+      expect(await exists(webId)).toBe(false);
       expect(warningLines(third.lines)).toEqual([]);
     });
 
     it('an image of a running container outside the platform is refused quietly', async () => {
-      expect((await imageIds()).has(workerId)).toBe(true);
+      expect(await exists(workerId)).toBe(true);
       expect(await docker('inspect', '--format', '{{.State.Running}}', runningName)).toBe('true');
       expect(warningLines(second.lines)).toEqual([]);
       expect(warningLines(third.lines)).toEqual([]);
@@ -604,9 +699,13 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       const state = { held: false, aborted: false };
       const agent = await startAgent(holdingRunner(state));
       const app = newApp();
-      const first = await deploy(agent, app, { retention: retentionFor(1, []) });
+      const composeFile = 'compose.named.yaml';
+      const first = await deploy(agent, app, { composeFile, retention: retentionFor(1, []) });
       const before = idsOf(await readEntries(agent, app), first.deploymentId);
-      const secondId = sendDeploy(agent, app, { retention: retentionFor(1, [first.deploymentId]) });
+      const secondId = sendDeploy(agent, app, {
+        composeFile,
+        retention: retentionFor(1, [first.deploymentId]),
+      });
       await finishDeploy(agent, secondId);
       await waitFor(() => state.held || undefined, 120_000);
       return { state, agent, app, before };
@@ -661,8 +760,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
         const deployed = await deploy(agent, app);
         const ids = idsOf(await readEntries(agent, app), deployed.deploymentId);
         expect(ids).toHaveLength(2);
-        const present = await imageIds();
-        for (const id of ids) expect(present.has(id)).toBe(true);
+        expect(await existing(ids)).toEqual([true, true]);
 
         agent.request({
           id: 'remove-preview',
@@ -673,8 +771,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
           () => repliesTo(agent, 'remove-preview').find((m) => m.type === 'app.status'),
           180_000,
         );
-        const after = await imageIds();
-        for (const id of ids) expect(after.has(id)).toBe(false);
+        expect(await existing(ids)).toEqual([false, false]);
         await expect(stat(join(agent.workspace, 'apps', app.id))).rejects.toThrow();
       },
       LONG,
@@ -691,19 +788,23 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
 
     beforeAll(async () => {
       agent = await startAgent();
-      first = await deploy(agent, app());
+      const composeFile = 'compose.named.yaml';
+      first = await deploy(agent, app(), { composeFile });
       firstIds = idsOf(await readEntries(agent, app()), first.deploymentId);
-      second = await deploy(agent, app());
+      second = await deploy(agent, app(), { composeFile });
       // Unreadable: it writes a skip line before the build and no cleanup line at all.
-      third = await deploy(agent, app(), { retention: { keep: 'two' }, waitForCleanup: false });
+      third = await deploy(agent, app(), {
+        composeFile,
+        retention: { keep: 'two' },
+        waitForCleanup: false,
+      });
     }, LONG);
 
     it('nothing is removed without retention in the deploy message', async () => {
       expect(firstIds).toHaveLength(2);
       expect(cleanupLines(first.lines)).toEqual([]);
       expect(cleanupLines(second.lines)).toEqual([]);
-      const present = await imageIds();
-      for (const id of firstIds) expect(present.has(id)).toBe(true);
+      expect(await existing(firstIds)).toEqual([true, true]);
     });
 
     it('an unreadable retention part leaves its line in the log', async () => {
@@ -716,9 +817,46 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
       );
       expect(skipped).toHaveLength(1);
       expect(cleanupLines(third.lines)).toEqual([]);
-      const present = await imageIds();
-      for (const id of firstIds) expect(present.has(id)).toBe(true);
+      expect(await existing(firstIds)).toEqual([true, true]);
     });
+  });
+
+  describe('an image that someone else named', () => {
+    it(
+      'an image that carries a name its build did not give it stays, and no removal is asked for it',
+      async () => {
+        const calls: string[][] = [];
+        const agent = await startAgent(recordingRunner(calls));
+        const app = newApp();
+        const composeFile = 'compose.named.yaml';
+        const first = await deploy(agent, app, { composeFile, retention: retentionFor(1, []) });
+        const recorded = idsOf(await readEntries(agent, app), first.deploymentId);
+        const webId = await imageOfService(recorded, 'web');
+        const foreign = `launchway-it-${suffix}-foreign:test`;
+        ownTags.push(foreign);
+        await docker('tag', webId, foreign);
+        // The build's own name goes, so the name given outside the platform is the only one left.
+        await docker('image', 'rm', `launchway-it-${app.id}-web:${first.deploymentId}`);
+
+        const second = await deploy(agent, app, {
+          composeFile,
+          retention: retentionFor(1, [first.deploymentId]),
+        });
+
+        const removals = calls.filter((c) => c[1] === 'image' && c[2] === 'rm');
+        expect(removals).toHaveLength(1);
+        expect(removals.flat()).not.toContain(webId);
+        expect(await exists(webId)).toBe(true);
+        expect(idsOf(await readEntries(agent, app), first.deploymentId)).toEqual([webId]);
+        expect(afterResultLine(second.lines)).toContain(
+          'removed 1 of older deployments (0 in use, 0 gone, 1 still tagged, 0 unknown)',
+        );
+        const warned = warningLines(second.lines);
+        expect(warned).toHaveLength(1);
+        expect(warned[0]?.line).toContain('carries a name its build did not give it');
+      },
+      LONG,
+    );
   });
 });
 

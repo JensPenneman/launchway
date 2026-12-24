@@ -144,6 +144,36 @@ export function parseIds(stdout: string): string[] {
   return [...new Set(ids)];
 }
 
+/**
+ * Records the images a deployment's build produced: lists them (on the listing's own timeout,
+ * independent of the job's signal) and merges them into the app's record. Never throws; returns
+ * the warnings.
+ */
+export async function recordBuilt(
+  run: Runner,
+  path: string,
+  appId: string,
+  deploymentId: string,
+): Promise<string[]> {
+  try {
+    const result = await run('docker', recordArgs(appId, deploymentId), {
+      timeoutMs: RECORD_TIMEOUT_MS,
+      captureStdoutBytes: LISTING_BYTES,
+    });
+    if (result.code !== 0 || result.timedOut) {
+      throw new Error(result.timedOut ? 'the listing timed out' : `exit ${result.code}`);
+    }
+    const ids = parseIds(result.stdout);
+    if (ids.length === 0) return [];
+    const record = await readRecord(path);
+    const next = appendBuilt(record.entries, deploymentId, ids);
+    await writeRecord(path, next.entries);
+    return [...(record.problem ? [record.problem] : []), ...next.warnings];
+  } catch (error) {
+    return [`the built images could not be recorded (${errorText(error)})`];
+  }
+}
+
 export interface PlannedRemoval {
   deploymentId: string;
   imageId: string;
@@ -442,8 +472,8 @@ function shortId(id: string): string {
   return id.slice(7, 19);
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+export function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 200);
 }
 
 function plural(count: number, word: string): string {

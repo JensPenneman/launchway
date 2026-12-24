@@ -27,14 +27,11 @@ import { childEnv, type Runner, type RunResult, runProcess } from './exec.js';
 import { classifyFailure, type FailedStep } from './failure-reason.js';
 import { checkoutPlan, fetchCommitPlan, type GitConfig, gitEnv } from './git.js';
 import {
-  appendBuilt,
   DEPLOY_PHASE,
-  parseIds,
+  errorText,
   planRemovals,
-  RECORD_TIMEOUT_MS,
-  type RemovalResult,
   readRecord,
-  recordArgs,
+  recordBuilt,
   removeRecorded,
   summaryLine,
   warningLine,
@@ -59,8 +56,6 @@ const WAIT_TIMEOUT_S = 600;
 const CONFIG_OUTPUT_LIMIT = 16 * 1024 * 1024;
 /** Output lines of a failed command that its classification looks at. */
 const CLASSIFY_LINES = 200;
-/** Output of the listing that finds a build's images. */
-const RECORD_LISTING_BYTES = 4 * 1024 * 1024;
 
 export interface DeploymentManagerOptions {
   logger: Logger;
@@ -448,7 +443,7 @@ class DeploymentRun {
     let succeeded = false;
     const retention = this.#readRetention();
     try {
-      if (retention) await this.#cleanBefore(retention);
+      if (retention) await this.#cleanImages(retention.keepDeploymentIds, 'before the build');
       dir = await workspace.prepareDeploymentDir(app.id, deploymentId);
       await this.#checkout(dir);
       const services = await this.#composeUp(dir);
@@ -462,7 +457,13 @@ class DeploymentRun {
     } catch (error) {
       this.#fail(error);
     } finally {
-      if (succeeded && retention) await this.#cleanAfter(retention);
+      if (succeeded && retention)
+        await this.#cleanImages(
+          [...retention.keepDeploymentIds]
+            .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
+            .slice(0, retention.keep - 1),
+          'after the deployment',
+        );
       this.#batcher.flush();
       try {
         const pruned = await workspace.prune(app.id, this.#options.keepCheckouts ?? 2, [
@@ -495,102 +496,31 @@ class DeploymentRun {
     this.#run(command, args, { env: this.#baseEnv(), ...options });
 
   /**
-   * Frees space before the build: removes the recorded images of deployments outside the keep list
-   * (the listed ones and this one). It never fails the deployment.
+   * One cleanup phase: removes the recorded images outside the keep list and writes the info line
+   * (before the build only when there was work). It never fails the deployment and sends no result.
    */
-  async #cleanBefore(retention: DeployRetention): Promise<void> {
+  async #cleanImages(
+    keepIds: readonly string[],
+    when: 'before the build' | 'after the deployment',
+  ): Promise<void> {
     const { deploymentId, app } = this.#payload;
     try {
       const path = this.#options.workspace.imageRecordPath(app.id);
       const record = await readRecord(path);
-      const plan = planRemovals(
-        record.entries,
-        retention.keepDeploymentIds,
-        deploymentId,
-        DEPLOY_PHASE.cap,
-      );
-      if (plan.length === 0) return;
+      const plan = planRemovals(record.entries, keepIds, deploymentId, DEPLOY_PHASE.cap);
+      if (plan.length === 0 && when === 'before the build') return;
       const result = await removeRecorded(
         { run: this.#imageRunner, appId: app.id, entries: record.entries },
         plan,
         { signal: this.#cleanupSignal, budgetMs: DEPLOY_PHASE.budgetMs },
       );
-      await writeRecord(path, result.entries);
-      this.#system(
-        summaryLine({
-          recorded: 0,
-          result,
-          keeping: retention.keepDeploymentIds.length + 1,
-        }),
-      );
-      this.#warn(result.warnings);
-    } catch (error) {
-      this.#log.warn({ err: error }, 'image cleanup before the build failed');
-      this.#warn([`the cleanup before the build failed (${errorText(error)})`]);
-    }
-  }
-
-  /**
-   * After a success: removes the recorded images of older deployments, keeping this one and the
-   * newest keep-1 listed ones, and writes the one info line. It never fails the deployment and
-   * sends no result.
-   */
-  async #cleanAfter(retention: DeployRetention): Promise<void> {
-    const { deploymentId, app } = this.#payload;
-    try {
-      const path = this.#options.workspace.imageRecordPath(app.id);
-      const record = await readRecord(path);
-      const keepIds = [...retention.keepDeploymentIds]
-        .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))
-        .slice(0, retention.keep - 1);
-      const plan = planRemovals(record.entries, keepIds, deploymentId, DEPLOY_PHASE.cap);
-      let result: RemovalResult = {
-        counts: { removed: 0, inUse: 0, gone: 0, stillTagged: 0, unknown: 0 },
-        entries: record.entries,
-        warnings: [],
-      };
-      if (plan.length > 0) {
-        result = await removeRecorded(
-          { run: this.#imageRunner, appId: app.id, entries: record.entries },
-          plan,
-          { signal: this.#cleanupSignal, ...DEPLOY_PHASE },
-        );
-        await writeRecord(path, result.entries);
-      }
+      if (plan.length > 0) await writeRecord(path, result.entries);
       const recorded = record.entries.find((e) => e.deploymentId === deploymentId)?.imageIds.length;
       this.#system(summaryLine({ recorded: recorded ?? 0, result, keeping: keepIds.length + 1 }));
       this.#warn([...(record.problem ? [record.problem] : []), ...result.warnings]);
     } catch (error) {
-      this.#log.warn({ err: error }, 'image cleanup after the deployment failed');
-      this.#warn([`the cleanup after the deployment failed (${errorText(error)})`]);
-    }
-  }
-
-  /**
-   * Records the images this deployment's build produced, right after the build returned, threw or
-   * was aborted. It has its own timeout (not the job's signal) and never throws.
-   */
-  async #recordBuilt(env: NodeJS.ProcessEnv): Promise<void> {
-    const { deploymentId, app } = this.#payload;
-    try {
-      const result = await this.#run('docker', recordArgs(app.id, deploymentId), {
-        env,
-        timeoutMs: RECORD_TIMEOUT_MS,
-        captureStdoutBytes: RECORD_LISTING_BYTES,
-      });
-      if (result.code !== 0 || result.timedOut) {
-        throw new Error(result.timedOut ? 'the listing timed out' : `exit ${result.code}`);
-      }
-      const ids = parseIds(result.stdout);
-      if (ids.length === 0) return;
-      const path = this.#options.workspace.imageRecordPath(app.id);
-      const record = await readRecord(path);
-      const next = appendBuilt(record.entries, deploymentId, ids);
-      await writeRecord(path, next.entries);
-      this.#warn([...(record.problem ? [record.problem] : []), ...next.warnings]);
-    } catch (error) {
-      this.#log.warn({ err: error }, 'recording the built images failed');
-      this.#warn([`the built images could not be recorded (${errorText(error)})`]);
+      this.#log.warn({ err: error }, `image cleanup ${when} failed`);
+      this.#warn([`the cleanup ${when} failed (${errorText(error)})`]);
     }
   }
 
@@ -816,7 +746,14 @@ class DeploymentRun {
           timeoutMs: TIMEOUTS.build,
         });
       } finally {
-        await this.#recordBuilt(env);
+        this.#warn(
+          await recordBuilt(
+            this.#imageRunner,
+            workspace.imageRecordPath(payload.app.id),
+            payload.app.id,
+            payload.deploymentId,
+          ),
+        );
       }
     }, this.#signal);
     // One pull at a time on the node, shared with checks and taken before a build slot; a pull
@@ -996,8 +933,4 @@ class DeploymentRun {
     if (message.type === 'deployment.result') this.#job.settle();
     this.#options.send({ id: this.#job.requestId, ...message });
   }
-}
-
-function errorText(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 200);
 }

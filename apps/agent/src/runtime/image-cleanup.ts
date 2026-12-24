@@ -574,8 +574,13 @@ interface Container {
   mounts: string[];
 }
 
+/**
+ * The fields are named as the CLI's typed object names them (`.ID`). A name that exists only in
+ * the raw JSON (`.Id`) makes the CLI read that instead, where the `HostConfig.Mounts` of a
+ * container without any is a missing key and fails the line.
+ */
 const CONTAINER_FORMAT =
-  '{"id":{{json .Id}},"image":{{json .Image}},"mounts":{{json .Mounts}},"asked":{{json .HostConfig.Mounts}}}';
+  '{"id":{{json .ID}},"image":{{json .Image}},"mounts":{{json .Mounts}},"asked":{{json .HostConfig.Mounts}}}';
 
 /** The containers of every state; undefined when they cannot all be read. */
 async function readContainers(docker: Docker): Promise<Container[] | undefined> {

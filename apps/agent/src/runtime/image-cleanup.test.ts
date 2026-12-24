@@ -616,7 +616,7 @@ describe('refusals', () => {
       'container',
       'inspect',
       '--format',
-      '{"id":{{json .Id}},"image":{{json .Image}},"mounts":{{json .Mounts}},"asked":{{json .HostConfig.Mounts}}}',
+      '{"id":{{json .ID}},"image":{{json .Image}},"mounts":{{json .Mounts}},"asked":{{json .HostConfig.Mounts}}}',
       '--',
       'a'.repeat(64),
     ]);

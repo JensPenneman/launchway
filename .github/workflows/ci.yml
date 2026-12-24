@@ -90,6 +90,57 @@ jobs:
       - name: Integration tests
         run: pnpm test:integration
 
+  image-cleanup:
+    name: Image cleanup (${{ matrix.store }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [classic, containerd]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
+
+      - name: Switch Docker to the containerd image store
+        if: matrix.store == 'containerd'
+        run: |
+          sudo mkdir -p /etc/docker
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '. * {"features": {"containerd-snapshotter": true}}' /etc/docker/daemon.json \
+              | sudo tee /etc/docker/daemon.json.new > /dev/null
+          else
+            echo '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json.new > /dev/null
+          fi
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+          sudo systemctl restart docker
+
+      - name: Check the image store
+        env:
+          STORE: ${{ matrix.store }}
+        run: |
+          status="$(docker info --format '{{json .DriverStatus}}')"
+          echo "$status"
+          if [ "$STORE" = containerd ]; then
+            echo "$status" | grep -q 'io.containerd.snapshotter.v1' \
+              || { echo "::error::The containerd image store is not active"; exit 1; }
+          else
+            if echo "$status" | grep -q 'io.containerd.snapshotter.v1'; then
+              echo "::error::The classic image store was expected"
+              exit 1
+            fi
+          fi
+
+      - name: Image cleanup tests
+        env:
+          LAUNCHWAY_IMAGE_CLEANUP_IT: "1"
+        run: pnpm --filter @launchway/agent exec vitest run --config vitest.integration.config.ts test/integration/image-cleanup.test.ts
+
   e2e:
     name: End-to-end tests
     runs-on: ubuntu-24.04

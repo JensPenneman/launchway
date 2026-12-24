@@ -29,8 +29,8 @@ import { readRecord } from '../../src/runtime/image-cleanup.js';
  * store. Every case asserts the same on both. The stores differ in what they do with an image whose
  * name moves to a newer build (the classic store keeps it unnamed, the containerd store may drop
  * it), so the cases that need an older image to stay use `compose.named.yaml`, which names each
- * build per deployment. It deletes images, so it only runs on a throwaway GitHub-hosted runner, and only when the
- * `image-cleanup` CI job opts in. The `integration` job skips the whole file.
+ * build per deployment. It deletes images, so it only runs on a throwaway GitHub-hosted runner, and
+ * only when the `image-cleanup` CI job opts in. The `integration` job skips the whole file.
  */
 
 const exec = promisify(execFile);
@@ -45,6 +45,9 @@ const proxyNetwork = `launchway-it-proxy-${suffix}`;
 const cloneUrl = 'https://git.example.test/acme/image-cleanup-fixture.git';
 const BUILD_BASE = 'alpine:3.22';
 const PULLED_IMAGE = 'busybox:1.37.0';
+/** A tag no registry has, so that a pull of it fails the deployment after the build. */
+const MISSING_IMAGE = 'busybox:0-launchway-it-missing';
+const REGISTRY_IMAGE = 'registry:2.8.3';
 /** The repository's own (losing) deployment label on the worker service. */
 const repositoryDeploymentLabel = generateId('dep');
 const LONG = 900_000;
@@ -116,11 +119,18 @@ const COMPOSE_NAMED = COMPOSE.replace(
   `  worker:\n    image: launchway-it-\${LAUNCHWAY_APP_ID}-worker:\${LAUNCHWAY_DEPLOYMENT_ID}\n`,
 );
 
+/** The same services, with the pulled image chosen per deploy message. */
+const COMPOSE_RETRY = COMPOSE.replace(
+  `image: ${PULLED_IMAGE}\n`,
+  `image: \${LAUNCHWAY_IT_SIDE_IMAGE}\n`,
+);
+
 async function createFixtureRepository(): Promise<void> {
   const src = join(tmp, 'src');
   await mkdir(join(src, 'web'), { recursive: true });
   await writeFile(join(src, 'compose.yaml'), COMPOSE);
   await writeFile(join(src, 'compose.named.yaml'), COMPOSE_NAMED);
+  await writeFile(join(src, 'compose.retry.yaml'), COMPOSE_RETRY);
   await writeFile(join(src, 'web', 'Dockerfile'), DOCKERFILE);
   await git(src, 'init', '--quiet', '--initial-branch', 'main');
   await git(src, 'add', '.');
@@ -306,7 +316,11 @@ interface DeployOptions {
   deploymentId?: DeploymentId;
   retention?: unknown;
   /** Default `compose.yaml`, whose builds take the default names. */
-  composeFile?: 'compose.yaml' | 'compose.named.yaml';
+  composeFile?: 'compose.yaml' | 'compose.named.yaml' | 'compose.retry.yaml';
+  /** Variables of the app, merged over the two the platform sends. */
+  env?: Record<string, string>;
+  /** Default `deploy-<deployment id>`; a second attempt of a deployment takes its own. */
+  requestId?: string;
   /** Wait for the cleanup line after the result when a retention part is given. Default true. */
   waitForCleanup?: boolean;
 }
@@ -324,21 +338,22 @@ function sendDeploy(agent: Agent, app: TestApp, options: DeployOptions): Deploym
     },
     build: { kind: 'compose', composeFiles: [options.composeFile ?? 'compose.yaml'] },
     // The two platform variables the compose files read, as the server sends them.
-    env: { LAUNCHWAY_APP_ID: app.id, LAUNCHWAY_DEPLOYMENT_ID: deploymentId },
+    env: { LAUNCHWAY_APP_ID: app.id, LAUNCHWAY_DEPLOYMENT_ID: deploymentId, ...options.env },
     routes: [],
     attach: [],
     network: { proxyNetwork, publishOnIp: '127.0.0.1' },
     ...(options.retention === undefined ? {} : { retention: options.retention }),
   };
-  agent.request({ id: `deploy-${deploymentId}`, type: 'deploy', payload });
+  const id = options.requestId ?? `deploy-${deploymentId}`;
+  agent.request({ id, type: 'deploy', payload });
   return deploymentId;
 }
 
-async function finishDeploy(agent: Agent, deploymentId: DeploymentId): Promise<{ web: string }> {
-  const requestId = `deploy-${deploymentId}`;
-  const result = await waitFor(() =>
-    repliesTo(agent, requestId).find((m) => m.type === 'deployment.result'),
-  );
+const resultOf = (agent: Agent, requestId: string) =>
+  waitFor(() => repliesTo(agent, requestId).find((m) => m.type === 'deployment.result'));
+
+async function finishDeploy(agent: Agent, requestId: string): Promise<{ web: string }> {
+  const result = await resultOf(agent, requestId);
   if (result.type !== 'deployment.result' || result.payload.outcome !== 'succeeded') {
     const lines = logLinesOf(agent, requestId).map((l) => l.line);
     throw new Error(`deployment failed: ${JSON.stringify(result.payload)}\n${lines.join('\n')}`);
@@ -349,10 +364,16 @@ async function finishDeploy(agent: Agent, deploymentId: DeploymentId): Promise<{
   return { web: web.containerId };
 }
 
+async function failDeploy(agent: Agent, app: TestApp, options: DeployOptions): Promise<void> {
+  const deploymentId = sendDeploy(agent, app, options);
+  const result = await resultOf(agent, options.requestId ?? `deploy-${deploymentId}`);
+  expect(result).toMatchObject({ payload: { deploymentId, outcome: 'failed' } });
+}
+
 async function deploy(agent: Agent, app: TestApp, options: DeployOptions = {}): Promise<Deployed> {
   const deploymentId = sendDeploy(agent, app, options);
-  const requestId = `deploy-${deploymentId}`;
-  const { web } = await finishDeploy(agent, deploymentId);
+  const requestId = options.requestId ?? `deploy-${deploymentId}`;
+  const { web } = await finishDeploy(agent, requestId);
   if (options.retention !== undefined && options.waitForCleanup !== false) {
     // The cleanup after a success writes its line after the result.
     await waitFor(
@@ -409,6 +430,30 @@ async function imageOfService(ids: readonly string[], service: string): Promise<
     if ((await imageLabels(id))['launchway.service'] === service) return id;
   }
   throw new Error(`no recorded image of the service ${service}`);
+}
+
+const removalsIn = (calls: string[][]) => calls.filter((c) => c[1] === 'image' && c[2] === 'rm');
+
+const idOf = (reference: string) =>
+  docker('image', 'inspect', '--format', '{{.Id}}', '--', reference);
+
+/** A registry of this file on a free port of 127.0.0.1; returns its address. */
+async function startRegistry(): Promise<string> {
+  const name = `launchway-it-${suffix}-registry`;
+  containers.push(name);
+  await docker('run', '--detach', '--name', name, '--publish', '127.0.0.1::5000', REGISTRY_IMAGE);
+  const [address = ''] = (await docker('port', name, '5000/tcp')).split('\n');
+  const started = Date.now();
+  while (
+    !(await fetch(`http://${address}/v2/`).then(
+      (response) => response.ok,
+      () => false,
+    ))
+  ) {
+    if (Date.now() - started > 60_000) throw new Error('the registry did not answer');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return address;
 }
 
 const afterResultLine = (lines: LogLine[]) =>
@@ -706,7 +751,7 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
         composeFile,
         retention: retentionFor(1, [first.deploymentId]),
       });
-      await finishDeploy(agent, secondId);
+      await finishDeploy(agent, `deploy-${secondId}`);
       await waitFor(() => state.held || undefined, 120_000);
       return { state, agent, app, before };
     }
@@ -854,6 +899,172 @@ describe.runIf(gate)('image cleanup against a real daemon', () => {
         const warned = warningLines(second.lines);
         expect(warned).toHaveLength(1);
         expect(warned[0]?.line).toContain('carries a name its build did not give it');
+      },
+      LONG,
+    );
+  });
+
+  describe('a deployment that takes two attempts, with keep 1', () => {
+    const app = newAppLazily();
+    const calls: string[][] = [];
+    const given = `launchway-it-${suffix}-between:test`;
+    let agent: Agent;
+    let deploymentId: DeploymentId;
+    let webId: string;
+    let commits: string[] = [];
+    let attempt: Deployed;
+    let afterAttempt: { deploymentId: string; imageIds: string[] }[];
+    let afterNext: { deploymentId: string; imageIds: string[]; names: string[] }[];
+
+    beforeAll(async () => {
+      agent = await startAgent(recordingRunner(calls));
+      deploymentId = generateId('dep');
+      const composeFile = 'compose.retry.yaml';
+      await failDeploy(agent, app(), {
+        composeFile,
+        deploymentId,
+        requestId: 'attempt-1',
+        env: { LAUNCHWAY_IT_SIDE_IMAGE: MISSING_IMAGE },
+        retention: retentionFor(1, []),
+      });
+      webId = await imageOfService(idsOf(await readEntries(agent, app()), deploymentId), 'web');
+
+      // Between the attempts: a name of someone's own, and two commits of a container of the image.
+      const committed = `launchway-it-${suffix}-between-commit:test`;
+      const source = `launchway-it-${suffix}-between-source`;
+      ownTags.push(given, committed);
+      containers.push(source);
+      await docker('tag', webId, given);
+      await docker('create', '--name', source, webId);
+      await docker('commit', source, committed);
+      // Without a name; it carries the app's label, by which the clean-up of this file finds it.
+      const unnamed = await docker('commit', source);
+      await docker('rm', source);
+      commits = [await idOf(committed), unnamed];
+
+      attempt = await deploy(agent, app(), {
+        composeFile,
+        deploymentId,
+        requestId: 'attempt-2',
+        env: { LAUNCHWAY_IT_SIDE_IMAGE: PULLED_IMAGE },
+        retention: retentionFor(1, []),
+      });
+      afterAttempt = await readEntries(agent, app());
+      await deploy(agent, app(), {
+        composeFile,
+        env: { LAUNCHWAY_IT_SIDE_IMAGE: PULLED_IMAGE },
+        retention: retentionFor(1, [deploymentId]),
+      });
+      afterNext = await readEntries(agent, app());
+    }, LONG);
+
+    it('a name given between two attempts of a deployment keeps its image', async () => {
+      expect(await exists(webId)).toBe(true);
+      expect(await idOf(given)).toBe(webId);
+      expect(removalsIn(calls).flat()).not.toContain(webId);
+      const entry = afterNext.find((e) => e.deploymentId === deploymentId);
+      expect([...(entry?.names ?? [])].sort()).toEqual(
+        ['web', 'worker'].map((service) => `${app().project}-${service}:latest`),
+      );
+    });
+
+    it('an image committed between two attempts is never recorded or removed', async () => {
+      expect(await existing(commits)).toEqual([true, true]);
+      for (const id of commits) {
+        for (const entry of [...afterAttempt, ...afterNext])
+          expect(entry.imageIds).not.toContain(id);
+        expect(removalsIn(calls).flat()).not.toContain(id);
+      }
+      expect(warningLines(attempt.lines).map((l) => l.line)).toContainEqual(
+        expect.stringContaining(
+          "carry this deployment's labels but none of the names its build gives",
+        ),
+      );
+    });
+  });
+
+  describe('references and uses from outside the platform, with keep 1', () => {
+    const composeFile = 'compose.named.yaml';
+
+    async function firstDeployment() {
+      const calls: string[][] = [];
+      const agent = await startAgent(recordingRunner(calls));
+      const app = newApp();
+      const first = await deploy(agent, app, { composeFile, retention: retentionFor(1, []) });
+      const recorded = idsOf(await readEntries(agent, app), first.deploymentId);
+      const webId = await imageOfService(recorded, 'web');
+      const workerId = await imageOfService(recorded, 'worker');
+      const nameOf = (service: string) => `launchway-it-${app.id}-${service}:${first.deploymentId}`;
+      const next = (earlier: Deployed) =>
+        deploy(agent, app, { composeFile, retention: retentionFor(1, [earlier.deploymentId]) });
+      return { calls, first, webId, workerId, nameOf, next };
+    }
+
+    it(
+      'an image that another repository references by digest stays',
+      async () => {
+        const { calls, first, webId, nameOf, next } = await firstDeployment();
+        const repository = `${await startRegistry()}/launchway-it-${suffix}/other`;
+        const pushed = `${repository}:test`;
+        ownTags.push(pushed);
+        await docker('tag', webId, pushed);
+        await docker('push', '--quiet', pushed);
+        const digests = JSON.parse(
+          await docker('image', 'inspect', '--format', '{{json .RepoDigests}}', '--', webId),
+        ) as string[];
+        const reference = digests.find((digest) => digest.startsWith(`${repository}@`)) ?? '';
+        expect(reference).not.toBe('');
+        ownTags.push(reference);
+        await docker('image', 'rm', pushed);
+        await docker('pull', '--quiet', reference);
+        // The build's own name goes, so the digest reference is the only one left.
+        await docker('image', 'rm', nameOf('web'));
+        expect(await idOf(reference)).toBe(webId);
+
+        const second = await next(first);
+
+        expect(removalsIn(calls)).toHaveLength(1);
+        expect(removalsIn(calls).flat()).not.toContain(webId);
+        expect(await exists(webId)).toBe(true);
+        expect(afterResultLine(second.lines)).toContain(
+          'removed 1 of older deployments (0 in use, 0 gone, 1 still tagged, 0 unknown)',
+        );
+        const warned = warningLines(second.lines);
+        expect(warned).toHaveLength(1);
+        expect(warned[0]?.line).toContain('carries a name its build did not give it');
+      },
+      LONG,
+    );
+
+    it(
+      'an image that a container mounts stays until the container is gone',
+      async () => {
+        const { calls, first, webId, workerId, nameOf, next } = await firstDeployment();
+        const running = `launchway-it-${suffix}-mount-running`;
+        const created = `launchway-it-${suffix}-mount-created`;
+        containers.push(running, created);
+        const mount = (source: string) => ['--mount', `type=image,source=${source},target=/m`];
+        await docker(
+          ...['run', '--detach', '--name', running, ...mount(webId)],
+          ...[PULLED_IMAGE, 'sleep', '3600'],
+        );
+        await docker(
+          ...['create', '--name', created, ...mount(nameOf('worker'))],
+          ...[PULLED_IMAGE, 'sleep', '3600'],
+        );
+
+        const second = await next(first);
+
+        expect(removalsIn(calls)).toEqual([]);
+        expect(await existing([webId, workerId])).toEqual([true, true]);
+        expect(afterResultLine(second.lines)).toContain(
+          'removed 0 of older deployments (2 in use, 0 gone, 0 still tagged, 0 unknown)',
+        );
+        expect(warningLines(second.lines)).toEqual([]);
+
+        await docker('rm', '--force', running, created);
+        await next(second);
+        expect(await existing([webId, workerId])).toEqual([false, false]);
       },
       LONG,
     );

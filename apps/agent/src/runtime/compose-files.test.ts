@@ -94,6 +94,62 @@ describe('buildOverride', () => {
     expect(override.services.web?.ports).toHaveLength(2);
     expect(override.services.missing).toBeUndefined();
   });
+
+  it('labels the image of every service with a build section with app, deployment and service', () => {
+    const built = {
+      services: {
+        web: { build: { context: '.' } },
+        worker: { build: { context: './worker' }, networks: { default: null } },
+      },
+    } as unknown as ComposeConfig;
+    const override = buildOverride(built, payload(null)) as {
+      services: Record<string, { build?: unknown }>;
+    };
+    const imageLabels = (service: string) => ({
+      'launchway.app': appId,
+      'launchway.deployment': deploymentId,
+      'launchway.service': service,
+    });
+    expect(override.services.web?.build).toEqual({ labels: imageLabels('web') });
+    expect(override.services.worker?.build).toEqual({ labels: imageLabels('worker') });
+  });
+
+  it('adds no build key to a service that only has an image', () => {
+    const mixed = {
+      services: {
+        api: { image: 'nginx:1.27' },
+        web: { build: { context: '.' } },
+      },
+    } as unknown as ComposeConfig;
+    const override = buildOverride(mixed, { ...payload(null), routes: [] }) as {
+      services: Record<string, Record<string, unknown>>;
+    };
+    expect(override.services.api).not.toHaveProperty('build');
+    expect(override.services.api).toEqual({
+      labels: {
+        'launchway.app': appId,
+        'launchway.deployment': deploymentId,
+        'launchway.service': 'api',
+      },
+    });
+    expect(override.services.web).toHaveProperty('build');
+  });
+
+  it('keeps the container labels as before', () => {
+    const built = {
+      services: { web: { build: { context: '.' } } },
+    } as unknown as ComposeConfig;
+    const override = buildOverride(built, payload(null)) as {
+      services: Record<string, { labels: Record<string, string>; build: { labels: unknown } }>;
+    };
+    const web = override.services.web;
+    expect(web?.labels).toEqual({
+      'launchway.app': appId,
+      'launchway.deployment': deploymentId,
+      'launchway.service': 'web',
+    });
+    expect(web?.build.labels).toEqual(web?.labels);
+  });
 });
 
 describe('synthesizeCompose', () => {

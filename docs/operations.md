@@ -973,20 +973,33 @@ For branch pushes, tag the image with the commit
 
 ## Disk use
 
-Launchway builds the images of a deployment on its node and keeps those of the
-newest deployments. A rollback rebuilds from source, and the engine's build
-cache makes that fast; the kept images are not what a rollback needs. It removes only images that
-its own agent recorded right after a build, for the app that built them
-([ADR 0024](adr/0024-remove-only-recorded-images.md)). Images that were pulled,
-committed or built by hand are never removed, and neither are images in use.
-The one exception is a hand-built image that carries an app's id and the id of
-its pending deployment: the agent records it like a build's own image, and it is
+Launchway builds the images of a deployment on its node and removes the images
+of older deployments, so the images of an app take bounded room on each node. A
+rollback rebuilds from source, and the engine's build cache makes that fast;
+older images are not what a rollback needs. It removes only images that its own
+agent recorded right after a build, for the app that built them, and only while
+every name they carry is one their build gave them ([ADR
+0024](adr/0024-remove-only-recorded-images.md)). Images that were pulled,
+committed or built by hand are never removed, and neither are images in use. The
+one exception is a hand-built image that carries an app's id and the id of its
+pending deployment: the agent records it like a build's own image, and it is
 removed later like the others, unless a container uses it.
 
-**What is kept.** The setting `imageKeepPerApp` (**Settings → Platform**,
-default 2, from 1 to 10) says how many successful production deployments of an
-app keep their images on a node. Previews are not counted. Before a build, one
-more deployment's images are kept, so the new build has room on a full disk.
+**What is spared.** The setting `imageKeepPerApp` (**Settings → Platform**,
+default 2, from 1 to 10) is the kept number: how many of an app's newest
+successful production deployments the cleanup spares on a node. Launchway never
+removes their images. It keeps no stock of older images: the engine may remove
+an older build by itself (see *Image stores*). Previews are not counted. Before
+a build, the cleanup spares one more deployment, so the new build has room on a
+full disk.
+
+**Image stores.** On the classic image store an older build stays on disk as an
+unnamed image until Launchway removes it. On the containerd image store the
+engine may remove an older build by itself as soon as a newer build takes its
+name, even while a container still runs from it; Launchway then finds it gone.
+Images named per deployment (for example with `${LAUNCHWAY_DEPLOYMENT_ID}` in
+the tag) stay on both stores until Launchway removes them. Launchway asks the
+engine about each image by its own id, so both stores lead to the same record.
 
 **When removal runs.**
 
@@ -1006,19 +1019,23 @@ Each removal step before or after a deployment removes at most 25 images and run
 at most 45 s. The removal when a preview closes removes at most 100 images and
 runs for at most 30 s.
 
-**What the log says.** After a successful deployment the log gets one info
-line, for example `image cleanup: recorded 2 images of this deployment; removed
-3 of older deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); keeping 2
+**What the log says.** After a successful deployment the log gets one info line,
+for example
+`image cleanup: recorded 2 images of this deployment; removed 3 of older
+deployments (1 in use, 0 gone, 1 still tagged, 0 unknown); spared: the newest 2
 deployments`. The line before a build leaves out the recorded part, because
 nothing is recorded yet. The words mean:
 
-- *in use*: a container, in any state, uses the image. It stays and is checked
-  again next time.
-- *gone*: the image was already removed outside Launchway. It leaves the record
-  quietly.
-- *still tagged*: the image has other tags as well (for example extra build
-  tags), so Docker does not remove it by id. It stays, and a warning line is
-  written.
+- *in use*: a container, in any state, has this image as its own image. It stays
+  and is checked again next time.
+- *gone*: the engine no longer has the image: it was removed outside Launchway,
+  or the engine removed it when a newer build took its name. Launchway decides
+  this only when the engine answered and an inspect of that very image did not
+  return it. It leaves the record quietly.
+- *still tagged*: the image carries a name its own build did not give it, or
+  names in more than one repository (for example extra build tags). Launchway
+  leaves it in place and writes a warning line; once the other names are gone, a
+  later cleanup removes it.
 - *unknown*: Launchway could not confirm the image's state. It stays, and a
   warning line is written.
 
@@ -1073,8 +1090,9 @@ the UI shows those nodes with an error until they are upgraded.
   Upgrade the agents on other nodes by hand, as above. In between nothing is
   removed: an agent without the server's part only records.
 - **First removal.** The record starts empty at the upgrade. With the default
-  kept number of 2, the first removal comes with the third successful
-  deployment after the upgrade.
+  kept number of 2, the first cleanup with work comes with the third successful
+  deployment after the upgrade. On the containerd image store its line may count
+  the older images as gone, because the engine removed them already.
 - **Going back.** Migration 0013 (the kept number) has no down path: restore
   the backup taken before the upgrade. An older agent ignores the record and
   the labels, and a later upgrade reads stale entries as gone.

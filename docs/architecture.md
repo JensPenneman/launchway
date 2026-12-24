@@ -85,8 +85,8 @@ of the same environment that are still waiting for their image.*
 newer deployment reaching `running` marks the previous one of the same
 environment `superseded` (production and every preview are separate
 environments). A rollback is
-simply a new deployment of an older ref (the build cache makes it fast, not
-the kept images; see [Disk use](operations.md#disk-use)).
+simply a new deployment of an older ref (the build cache makes it fast; older
+images are not needed; see [Disk use](operations.md#disk-use)).
 
 ## 3. System architecture
 

@@ -9,8 +9,7 @@ export interface DependabotDependency {
 }
 
 export type DependabotMetadata =
-  | { ok: true; dependencies: DependabotDependency[] }
-  | { ok: false; reason: string };
+  { ok: true; dependencies: DependabotDependency[] } | { ok: false; reason: string };
 
 const START = /^-{3}[ \t]*$/;
 const TRAILER = /^[A-Za-z][A-Za-z-]*:[ \t].*$/;

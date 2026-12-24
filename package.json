@@ -33,12 +33,12 @@
     "openapi:generate": "turbo run openapi:generate"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.12",
     "@commitlint/cli": "21.3.0",
     "@commitlint/config-conventional": "21.3.0",
-    "knip": "6.53.0",
-    "lefthook": "2.3.1",
-    "turbo": "2.11.14",
+    "knip": "6.57.0",
+    "lefthook": "2.3.3",
+    "turbo": "2.11.17",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

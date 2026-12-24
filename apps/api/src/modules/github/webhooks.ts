@@ -186,8 +186,7 @@ const PULL_REQUEST_ACTIONS: ReadonlySet<string> = new Set([
 
 /** What a `pull_request` event does to the preview of one app; `reason` explains a skip. */
 type PreviewAction =
-  | { readonly kind: 'open' | 'close' }
-  | { readonly kind: 'ignore'; readonly reason?: string };
+  { readonly kind: 'open' | 'close' } | { readonly kind: 'ignore'; readonly reason?: string };
 
 /** `pull_request` actions that run the checks of the head commit. */
 const CHECK_PULL_REQUEST_ACTIONS: ReadonlySet<string> = new Set([

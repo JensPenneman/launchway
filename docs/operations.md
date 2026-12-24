@@ -978,6 +978,9 @@ rollback can rebuild quickly from the build cache. It removes only images that
 its own agent recorded right after a build, for the app that built them
 ([ADR 0024](adr/0024-remove-only-recorded-images.md)). Images that were pulled,
 committed or built by hand are never removed, and neither are images in use.
+The one exception is a hand-built image that carries an app's id and the id of
+its pending deployment: the agent records it like a build's own image, and it is
+removed later like the others, unless a container uses it.
 
 **What is kept.** The setting `imageKeepPerApp` (**Settings → Platform**,
 default 2, from 1 to 10) says how many successful production deployments of an
@@ -998,7 +1001,9 @@ more deployment's images are kept, so the new build has room on a full disk.
 - Deleting an app does not remove its images for now; they stay on the node
   until you remove them.
 
-Each removal step removes at most 25 images and runs for at most 45 s.
+Each removal step before or after a deployment removes at most 25 images and runs for
+at most 45 s. The removal when a preview closes removes at most 100 images and
+runs for at most 30 s.
 
 **What the log says.** After a successful deployment the log gets one info
 line, for example `image cleanup: recorded 2 images of this deployment; removed

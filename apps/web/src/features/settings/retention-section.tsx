@@ -10,7 +10,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { fieldError, number } from '@/lib/form';
 
-/** Platform setting of the images of deployments: how many successful production deployments per app a node keeps. */
+/**
+ * Platform setting of the image cleanup: how many of an app's newest successful production
+ * deployments it spares on a node.
+ */
 export function ImageRetentionCard({ settings }: { settings: Settings }) {
   const [kept, setKept] = useState(String(settings.imageKeepPerApp));
   const keptError = kept.trim() === '' ? 'Required' : fieldError(ImageKeepPerApp, number(kept));

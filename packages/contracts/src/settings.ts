@@ -59,6 +59,19 @@ export const NotifyToken = z
   .max(512)
   .regex(/^[\x21-\x7e]+$/, 'Must be printable ASCII without spaces (it travels in a header)');
 
+/** Largest image keep count per app that the platform accepts. */
+export const MAX_IMAGE_KEEP_PER_APP = 10;
+/** Image keep count per app when the setting was never changed. */
+export const DEFAULT_IMAGE_KEEP_PER_APP = 2;
+
+/** Successful production deployments of an app whose images a node keeps. */
+export const ImageKeepPerApp = z.number().int().min(1).max(MAX_IMAGE_KEEP_PER_APP).openapi({
+  description:
+    'Successful production deployments of an app whose images a node keeps (after a deployment; before a build one more); previews are not counted, their images go when they close; needs agents of this version',
+  example: DEFAULT_IMAGE_KEEP_PER_APP,
+});
+export type ImageKeepPerApp = z.infer<typeof ImageKeepPerApp>;
+
 /** Platform settings (a single record). */
 export const Settings = z
   .object({

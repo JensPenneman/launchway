@@ -301,9 +301,7 @@ function forwardAuth(upstreamUrl: string, requestUri: string): string[] {
 }
 
 type Gate =
-  | { kind: 'none' }
-  | { kind: 'ready'; lines: string[] }
-  | { kind: 'unavailable'; reason: string };
+  { kind: 'none' } | { kind: 'ready'; lines: string[] } | { kind: 'unavailable'; reason: string };
 
 /**
  * The `(gate)` snippet: an external URL as entered, or an app service reached by its alias on the

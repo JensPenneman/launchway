@@ -350,10 +350,7 @@ export const SERVER_TO_AGENT_TYPES = ServerToAgentMessage.options.map(
 const Envelope = z.object({ id: MessageId, type: z.string().min(1).max(64), payload: z.unknown() });
 
 export type ParseFailureReason =
-  | 'invalid-json'
-  | 'invalid-envelope'
-  | 'unknown-type'
-  | 'invalid-payload';
+  'invalid-json' | 'invalid-envelope' | 'unknown-type' | 'invalid-payload';
 
 export type ParseResult<T> =
   | { ok: true; message: T }

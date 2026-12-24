@@ -227,6 +227,8 @@ const inspectOf = (items: FakeImage[]) =>
 /** The names of a build of two services. */
 const BUILD: ReadonlySet<string> = new Set(['app-web:latest', 'app-worker:latest']);
 const ls = (...ids: string[]) => ({ stdout: `${ids.join('\n')}\n` });
+const containerLine = (name: string, image: string, mounts: object[] = [], asked?: object[]) =>
+  `${JSON.stringify({ id: name.repeat(64), image, mounts, asked: asked ?? null })}\n`;
 const OPTIONS = { budgetMs: 45_000 };
 
 function setUp(entries: RecordEntry[], handlers: Record<string, Handler>) {
@@ -273,7 +275,13 @@ describe('removal', () => {
     const outcome = await run();
     expect(outcome.counts).toMatchObject({ gone: 1, removed: 1 });
     expect(outcome.entries).toEqual([]);
-    expect(docker.keys()).toEqual(['image inspect', 'image ls', 'image rm']);
+    expect(docker.keys()).toEqual([
+      'image inspect',
+      'image ls',
+      'container ls',
+      'image inspect',
+      'image rm',
+    ]);
     expect(docker.calls[1]?.args).toEqual(['image', 'ls', '--all', '--quiet', '--no-trunc']);
   });
 
@@ -299,7 +307,14 @@ describe('removal', () => {
   it('makes no listing call when the inspect returned every planned id', async () => {
     const { docker, run } = setUp([entry('dep_1', 1, 2)], healthy('dep_1', 1, 2));
     await run();
-    expect(docker.keys()).toEqual(['image inspect', 'image rm', 'image rm']);
+    expect(docker.keys()).toEqual([
+      'image inspect',
+      'container ls',
+      'image inspect',
+      'image rm',
+      'image inspect',
+      'image rm',
+    ]);
   });
 
   it('reads the inspect output whatever its exit code', async () => {
@@ -356,7 +371,11 @@ describe('removal', () => {
     });
     await run();
     expect(docker.calls[0]?.args).toEqual(['image', 'inspect', '--', id(1), id(2), id(3)]);
-    expect(docker.calls.filter((c) => c.args[1] === 'inspect')).toHaveLength(1);
+    expect(docker.calls.filter((c) => c.args[1] === 'inspect').map((c) => c.args)).toEqual([
+      ['image', 'inspect', '--', id(1), id(2), id(3)],
+      ['image', 'inspect', '--', id(1)],
+      ['image', 'inspect', '--', id(3)],
+    ]);
   });
 
   it('skips an id whose labels differ from its entry', async () => {
@@ -414,6 +433,7 @@ describe('removal', () => {
       }),
       'image rm': () => ({ code: 1 }),
       'container ls': () => ({ stdout: `${'a'.repeat(64)}\n` }),
+      'container inspect': () => ({ stdout: containerLine('a', id(9)) }),
     });
     await run();
     await recordBuilt(docker.run, join(dir, 'images.json'), APP, 'dep_1', BUILD);
@@ -517,12 +537,12 @@ describe('recording', () => {
 });
 
 describe('refusals', () => {
-  /** The first inspect returns the image; the second returns it only when `present`. */
+  /** The first look and the one before the rm return the image; the second look only if `present`. */
   const inspects = (present: boolean, tags: string[] = []): Handler => {
     let n = 0;
     return () => {
       n += 1;
-      return n === 1 || present
+      return n <= 2 || present
         ? { stdout: inspectOf([{ id: id(1), deploymentId: 'dep_1', tags }]) }
         : { code: 1, stdout: '[]' };
     };
@@ -532,18 +552,21 @@ describe('refusals', () => {
     'image rm': () => ({ code: 1, stdout: '' }),
     ...second,
   });
-  const container =
-    (image: string): Handler =>
-    (call) =>
-      call.args.includes('--format') ? { stdout: `${'a'.repeat(64)} ${image}\n` } : {};
-  const containers: Handler = () => ({ stdout: `${'a'.repeat(64)}\n` });
+  /** No container at the first listing; `names` at the second. */
+  const appearing = (...names: string[]): Handler => {
+    let n = 0;
+    return () => {
+      n += 1;
+      return n === 1 ? {} : ls(...names.map((name) => name.repeat(64)));
+    };
+  };
 
   it('a refused id used by a stopped container is in use', async () => {
     const { docker, run } = setUp(
       [entry('dep_1', 1)],
       refusing({
-        'container ls': containers,
-        'container inspect': container(id(1)),
+        'container ls': appearing('a'),
+        'container inspect': () => ({ stdout: containerLine('a', id(1)) }),
       }),
     );
     const outcome = await run();
@@ -557,7 +580,7 @@ describe('refusals', () => {
       'container',
       'inspect',
       '--format',
-      '{{.Id}} {{.Image}}',
+      '{"id":{{json .Id}},"image":{{json .Image}},"mounts":{{json .Mounts}},"asked":{{json .HostConfig.Mounts}}}',
       '--',
       'a'.repeat(64),
     ]);
@@ -593,11 +616,17 @@ describe('refusals', () => {
   });
 
   it('a container inspect that exits 1 still counts the containers it returned', async () => {
+    let listed = 0;
     const { run } = setUp(
       [entry('dep_1', 1)],
       refusing({
-        'container ls': () => ({ stdout: `${'a'.repeat(64)}\n${'b'.repeat(64)}\n` }),
-        'container inspect': () => ({ code: 1, stdout: `${'a'.repeat(64)} ${id(1)}\n` }),
+        'container ls': () => {
+          listed += 1;
+          // Nothing at first; then two containers, of which one is gone by the next listing.
+          if (listed === 1) return {};
+          return listed === 2 ? ls('a'.repeat(64), 'b'.repeat(64)) : ls('a'.repeat(64));
+        },
+        'container inspect': () => ({ code: 1, stdout: containerLine('a', id(1)) }),
       }),
     );
     const outcome = await run();
@@ -606,7 +635,16 @@ describe('refusals', () => {
   });
 
   it('a second look that cannot answer makes every refused id unknown', async () => {
-    const { run } = setUp([entry('dep_1', 1)], refusing({ 'container ls': () => ({ code: 1 }) }));
+    let listed = 0;
+    const { run } = setUp(
+      [entry('dep_1', 1)],
+      refusing({
+        'container ls': () => {
+          listed += 1;
+          return listed === 1 ? {} : { code: 1 };
+        },
+      }),
+    );
     const outcome = await run();
     expect(outcome.counts).toMatchObject({ unknown: 1, gone: 0 });
     expect(outcome.warnings).toHaveLength(1);
@@ -634,6 +672,157 @@ describe('refusals', () => {
     expect(outcome.counts).toMatchObject({ unknown: 1, removed: 0 });
     expect(outcome.entries).toEqual([entry('dep_1', 1)]);
     expect(outcome.warnings).toHaveLength(1);
+  });
+});
+
+describe('references and uses', () => {
+  const IMAGE = `sha256:${'ab12'.repeat(16)}`;
+  const DIGEST = `sha256:${'cd'.repeat(32)}`;
+  const NAME = 'app-web:latest';
+  const recorded: RecordEntry = { deploymentId: 'dep_1', imageIds: [IMAGE], names: [NAME] };
+  const image = (over: Partial<FakeImage> = {}) => ({
+    stdout: inspectOf([{ id: IMAGE, deploymentId: 'dep_1', ...over }]),
+  });
+  const one = (over: Partial<FakeImage>, handlers: Record<string, Handler> = {}) =>
+    setUp([recorded], { 'image inspect': () => image(over), ...handlers });
+  const mounting = (mounts: object[], asked?: object[]): Record<string, Handler> => ({
+    'container ls': () => ls('a'.repeat(64)),
+    'container inspect': () => ({ stdout: containerLine('a', id(9), mounts, asked) }),
+  });
+
+  it('keeps an image that another repository references by digest', async () => {
+    const { docker, run } = one({ digests: [`other/app@${DIGEST}`] });
+    const outcome = await run();
+    expect(outcome.counts).toMatchObject({ stillTagged: 1, removed: 0 });
+    expect(outcome.warnings).toEqual([
+      `image ${IMAGE.slice(7, 19)} carries a name its build did not give it; kept`,
+    ]);
+    expect(docker.keys()).toEqual(['image inspect']);
+  });
+
+  it("removes an image whose digest references are in its build's own repository", async () => {
+    const { run } = one({ tags: [NAME], digests: [`app-web@${DIGEST}`] });
+    expect((await run()).counts).toMatchObject({ removed: 1, stillTagged: 0 });
+  });
+
+  it('keeps an image that a container mounts', async () => {
+    const references = [
+      IMAGE,
+      IMAGE.slice(7, 19),
+      `app-web@${DIGEST}`,
+      `other/app@${IMAGE}`,
+      // A name of the entry that has moved on: the image no longer carries it.
+      'docker.io/library/app-web',
+    ];
+    for (const reference of references) {
+      for (const handlers of [
+        mounting([{ Type: 'image', Name: reference, Source: '' }]),
+        mounting([], [{ Type: 'image', Source: reference }]),
+      ]) {
+        const { docker, run } = one({ digests: [`app-web@${DIGEST}`] }, handlers);
+        const outcome = await run();
+        expect(outcome.counts).toMatchObject({ inUse: 1, removed: 0 });
+        expect(outcome.warnings).toEqual([]);
+        expect(outcome.entries).toEqual([recorded]);
+        expect(docker.keys()).not.toContain('image rm');
+      }
+    }
+  });
+
+  it('a mount of another image, or a volume with the same name, does not count', async () => {
+    const { run } = one(
+      {},
+      mounting(
+        [
+          { Type: 'image', Name: 'other:latest', Source: '1234567890ab' },
+          { Type: 'volume', Name: 'app-web', Source: IMAGE },
+        ],
+        [{ Type: 'volume', Source: 'app-web' }],
+      ),
+    );
+    expect((await run()).counts).toMatchObject({ removed: 1, inUse: 0 });
+  });
+
+  it('removes nothing when the containers cannot be read', async () => {
+    const failing: Record<string, Handler>[] = [
+      { 'container ls': () => ({ code: 1 }) },
+      { 'container ls': () => ls('a'.repeat(64)), 'container inspect': () => ({ code: 1 }) },
+    ];
+    for (const handlers of failing) {
+      const { docker, run } = one({}, handlers);
+      const outcome = await run();
+      expect(outcome.counts).toMatchObject({ unknown: 1, removed: 0 });
+      expect(outcome.warnings).toEqual(['the containers could not be read; nothing was removed']);
+      expect(outcome.entries).toEqual([recorded]);
+      expect(docker.keys()).not.toContain('image rm');
+    }
+  });
+
+  it('a container that is gone by the second listing does not stop the removal', async () => {
+    let listed = 0;
+    const { run } = one(
+      {},
+      {
+        'container ls': () => {
+          listed += 1;
+          return listed === 1 ? ls('a'.repeat(64)) : {};
+        },
+        'container inspect': () => ({ code: 1 }),
+      },
+    );
+    const outcome = await run();
+    expect(outcome.counts).toMatchObject({ removed: 1 });
+    expect(outcome.warnings).toEqual([]);
+  });
+
+  it('reads the containers once, before the first removal, and not at all when nothing may go', async () => {
+    const both = setUp([entry('dep_1', 1, 2)], healthy('dep_1', 1, 2));
+    await both.run();
+    expect(both.docker.keys()).toEqual([
+      'image inspect',
+      'container ls',
+      'image inspect',
+      'image rm',
+      'image inspect',
+      'image rm',
+    ]);
+    const none = one({ tags: ['other:latest'] });
+    await none.run();
+    expect(none.docker.keys()).toEqual(['image inspect']);
+  });
+
+  it('keeps an image that gets a name between the look and its removal', async () => {
+    let looks = 0;
+    const { docker, run } = one(
+      {},
+      {
+        'image inspect': () => {
+          looks += 1;
+          return image(looks === 1 ? {} : { tags: ['other/app:1'] });
+        },
+      },
+    );
+    const outcome = await run();
+    expect(outcome.counts).toMatchObject({ stillTagged: 1, removed: 0 });
+    expect(outcome.warnings).toHaveLength(1);
+    expect(docker.keys()).toEqual(['image inspect', 'container ls', 'image inspect']);
+  });
+
+  it('an id that is missing right before its removal is left to the second look', async () => {
+    let looks = 0;
+    const { docker, run } = one(
+      {},
+      {
+        'image inspect': () => {
+          looks += 1;
+          return looks === 1 ? image() : { code: 1, stdout: '[]' };
+        },
+      },
+    );
+    const outcome = await run();
+    expect(outcome.counts).toMatchObject({ gone: 1, removed: 0 });
+    expect(outcome.entries).toEqual([]);
+    expect(docker.keys()).not.toContain('image rm');
   });
 });
 

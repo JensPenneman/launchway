@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { LAUNCHWAY_LABELS } from '@launchway/contracts';
 import { z } from 'zod';
 import type { Runner, RunResult } from './exec.js';
+import { printedName, repositoryOf } from './image-names.js';
 
 /**
  * The record of the images an app's builds produced, and the removal of the recorded ones.
@@ -349,9 +350,12 @@ class Stop extends Error {
 
 /**
  * Removes the planned images by state, not by the daemon's wording: one inspect of the planned ids,
- * one `rm` per verified id, and after a refusal one second look (inspect and containers). An id is
- * gone only when the engine answered and an inspect of that very id did not return it. Nothing is
- * forced and nothing throws; what was not seen removed or gone stays in the returned record.
+ * one look at the containers before the first removal, then per id one more inspect right before its
+ * `rm`, and after a refusal one second look (inspect and containers). An id is removed only while
+ * every name it carries, by tag or by digest, is one its build gave it and no container runs from it
+ * or mounts it; without a readable container list nothing is removed. An id is gone only when the
+ * engine answered and an inspect of that very id did not return it. Nothing is forced and nothing
+ * throws; what was not seen removed or gone stays in the returned record.
  */
 export async function removeRecorded(
   ctx: RemovalContext,
@@ -396,6 +400,15 @@ export async function removeRecorded(
 
   const namesOf = new Map(ctx.entries.map((entry) => [entry.deploymentId, new Set(entry.names)]));
   const warn = (id: string, text: string) => warnings.push(`image ${shortId(id)} ${text}`);
+  const namesFor = (item: PlannedRemoval) => namesOf.get(item.deploymentId) ?? new Set<string>();
+  /** Settles an id that may not go; true when it may. */
+  const mayGo = (item: PlannedRemoval, found: Inspected): boolean => {
+    const held = holdBack(found, ctx.appId, item.deploymentId, namesFor(item));
+    if (!held) return true;
+    warn(item.imageId, held.warning);
+    settle(item.imageId, held.outcome);
+    return false;
+  };
 
   try {
     // 1. One inspect of every planned id; a listing only when it left one out.
@@ -409,34 +422,43 @@ export async function removeRecorded(
     }
 
     // 2. Judge each id by what the inspect returned.
-    const verified: PlannedRemoval[] = [];
+    const verified: { item: PlannedRemoval; found: Inspected }[] = [];
     for (const item of plan) {
       const found = first.found.get(item.imageId);
-      const names = namesOf.get(item.deploymentId);
-      if (!found) {
-        if (!first.listed.has(item.imageId)) {
-          settle(item.imageId, 'gone');
-          continue;
-        }
+      if (found) {
+        if (mayGo(item, found)) verified.push({ item, found });
+      } else if (!first.listed.has(item.imageId)) {
+        settle(item.imageId, 'gone');
+      } else {
         warn(item.imageId, 'is listed but inspect did not return it; kept');
         settle(item.imageId, 'unknown');
-      } else if (
-        found.labels[LAUNCHWAY_LABELS.app] !== ctx.appId ||
-        found.labels[LAUNCHWAY_LABELS.deployment] !== item.deploymentId
-      ) {
-        warn(item.imageId, 'does not match its record entry; kept');
-        settle(item.imageId, 'unknown');
-      } else if (found.tags.some((tag) => !names?.has(tag))) {
-        warn(item.imageId, 'carries a name its build did not give it; kept');
-        settle(item.imageId, 'stillTagged');
-      } else {
-        verified.push(item);
       }
     }
 
-    // 3. One rm per verified id.
+    // 3. The containers, once, before the first removal.
+    const containers = verified.length > 0 ? await readContainers(docker) : [];
+    if (!containers) {
+      for (const { item } of verified) settle(item.imageId, 'unknown');
+      warnings.push('the containers could not be read; nothing was removed');
+      return finish();
+    }
+
+    // 4. One rm per id that no container uses, each id inspected again right before it.
     const refused: PlannedRemoval[] = [];
-    for (const item of verified) {
+    for (const { item, found } of verified) {
+      if (usesImage(containers, item.imageId, found, namesFor(item))) {
+        settle(item.imageId, 'inUse');
+        continue;
+      }
+      const inspect = await tryRun(() =>
+        docker(['image', 'inspect', '--', item.imageId], INSPECT_BYTES),
+      );
+      const now = parseInspect(inspect?.stdout ?? '').get(item.imageId);
+      if (!now) {
+        refused.push(item);
+        continue;
+      }
+      if (!mayGo(item, now)) continue;
       const result = await tryRun(() =>
         docker(['image', 'rm', '--no-prune', '--', item.imageId], 0),
       );
@@ -450,14 +472,15 @@ export async function removeRecorded(
       }
     }
 
-    // 4. One second look for the refused ids.
+    // 5. One second look for the refused ids.
     if (refused.length > 0) {
       const second = await look(
         docker,
         refused.map((item) => item.imageId),
       );
-      const used = second.answered ? await usedImages(docker) : undefined;
-      for (const { imageId } of refused) {
+      const users = second.answered ? await readContainers(docker) : undefined;
+      for (const item of refused) {
+        const { imageId } = item;
         const found = second.found.get(imageId);
         if (!second.answered) {
           warn(imageId, 'could not be removed or looked at again; kept');
@@ -467,10 +490,10 @@ export async function removeRecorded(
         } else if (!found) {
           warn(imageId, 'is listed but inspect did not return it; kept');
           settle(imageId, 'unknown');
-        } else if (!used) {
+        } else if (!users) {
           warn(imageId, 'could not be removed and the containers could not be read; kept');
           settle(imageId, 'unknown');
-        } else if (used.has(imageId)) {
+        } else if (usesImage(users, imageId, found, namesFor(item))) {
           settle(imageId, 'inUse');
         } else if (found.tags.length > 1) {
           warn(imageId, 'still carries names in more than one repository; kept');
@@ -519,27 +542,120 @@ async function look(docker: Docker, ids: readonly string[]): Promise<Look> {
   return { found, listed: new Set(answered ? parseIds(listing.stdout) : []), answered };
 }
 
-/** The image ids of the containers of every state; undefined when they cannot be listed. */
-async function usedImages(docker: Docker): Promise<Set<string> | undefined> {
-  const containers = await tryRun(() =>
-    docker(['container', 'ls', '--all', '--quiet', '--no-trunc'], LISTING_BYTES),
-  );
-  if (containers?.code !== 0 || containers.timedOut) return undefined;
-  const ids = containers.stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => /^[0-9a-f]{64}$/.test(line));
-  const used = new Set<string>();
-  if (ids.length === 0) return used;
+/** Why an image that was inspected stays; undefined when it may go. */
+function holdBack(
+  found: Inspected,
+  appId: string,
+  deploymentId: string,
+  names: ReadonlySet<string>,
+): { outcome: 'unknown' | 'stillTagged'; warning: string } | undefined {
+  if (
+    found.labels[LAUNCHWAY_LABELS.app] !== appId ||
+    found.labels[LAUNCHWAY_LABELS.deployment] !== deploymentId
+  ) {
+    return { outcome: 'unknown', warning: 'does not match its record entry; kept' };
+  }
+  // The containerd store lists the build's own name as a digest reference, so repositories count.
+  const repositories = new Set([...names].map(repositoryOf));
+  if (
+    found.tags.some((tag) => !names.has(tag)) ||
+    found.digests.some((digest) => !repositories.has(repositoryOf(digest)))
+  ) {
+    return { outcome: 'stillTagged', warning: 'carries a name its build did not give it; kept' };
+  }
+  return undefined;
+}
+
+interface Container {
+  id: string;
+  /** The id of the image the container runs from. */
+  image: string;
+  /** The references of its image mounts, as they were asked for. */
+  mounts: string[];
+}
+
+const CONTAINER_FORMAT =
+  '{"id":{{json .Id}},"image":{{json .Image}},"mounts":{{json .Mounts}},"asked":{{json .HostConfig.Mounts}}}';
+
+/** The containers of every state; undefined when they cannot all be read. */
+async function readContainers(docker: Docker): Promise<Container[] | undefined> {
+  const list = async () => {
+    const result = await tryRun(() =>
+      docker(['container', 'ls', '--all', '--quiet', '--no-trunc'], LISTING_BYTES),
+    );
+    if (result?.code !== 0 || result.timedOut) return undefined;
+    return result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => /^[0-9a-f]{64}$/.test(line));
+  };
+  const ids = await list();
+  if (!ids || ids.length === 0) return ids;
   // A container that vanished since the listing fails the call; the other lines still count.
   const inspect = await tryRun(() =>
-    docker(['container', 'inspect', '--format', '{{.Id}} {{.Image}}', '--', ...ids], LISTING_BYTES),
+    docker(['container', 'inspect', '--format', CONTAINER_FORMAT, '--', ...ids], INSPECT_BYTES),
   );
-  for (const line of inspect?.stdout.split('\n') ?? []) {
-    const image = line.trim().split(' ')[1];
-    if (image) used.add(image);
+  const containers = (inspect?.stdout.split('\n') ?? []).flatMap(parseContainer);
+  const returned = new Set(containers.map((container) => container.id));
+  const missing = ids.filter((id) => !returned.has(id));
+  if (missing.length > 0) {
+    const again = await list();
+    if (!again || missing.some((id) => again.includes(id))) return undefined;
   }
-  return used;
+  return containers;
+}
+
+/** One line of the container inspect; nothing for a line that is not such an object. */
+function parseContainer(line: string): Container[] {
+  let json: unknown;
+  try {
+    json = JSON.parse(line);
+  } catch {
+    return [];
+  }
+  if (typeof json !== 'object' || json === null) return [];
+  const { id, image, mounts, asked } = json as Record<string, unknown>;
+  if (typeof id !== 'string' || typeof image !== 'string') return [];
+  return [
+    {
+      id,
+      image,
+      mounts: [...imageMounts(mounts, ['Name', 'Source']), ...imageMounts(asked, ['Source'])],
+    },
+  ];
+}
+
+/** The non-empty strings under `keys` of the mounts of type `image`. */
+function imageMounts(mounts: unknown, keys: readonly string[]): string[] {
+  if (!Array.isArray(mounts)) return [];
+  return mounts.flatMap((mount) => {
+    if (typeof mount !== 'object' || mount === null) return [];
+    const fields = mount as Record<string, unknown>;
+    if (fields.Type !== 'image') return [];
+    return strings(keys.map((key) => fields[key])).filter((value) => value !== '');
+  });
+}
+
+/** Whether a container runs from the image or mounts it: by id, digest or a name its build gave. */
+function usesImage(
+  containers: readonly Container[],
+  id: string,
+  found: Inspected,
+  names: ReadonlySet<string>,
+): boolean {
+  const digests = new Set(found.digests.map((digest) => digest.slice(digest.indexOf('@') + 1)));
+  const refersTo = (reference: string): boolean => {
+    const hex = reference.replace(/^sha256:/, '');
+    if (/^[0-9a-f]{1,64}$/.test(hex) && id.slice(7).startsWith(hex)) return true;
+    const at = reference.indexOf('@');
+    if (at !== -1) {
+      const digest = reference.slice(at + 1);
+      if (digest === id || digests.has(digest)) return true;
+    }
+    const name = printedName(reference);
+    return name !== undefined && names.has(name);
+  };
+  return containers.some((container) => container.image === id || container.mounts.some(refersTo));
 }
 
 /** Runs a call; a rejection (the program could not start) is a failed call, not an exception. */

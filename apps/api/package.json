@@ -30,7 +30,7 @@
     "@simplewebauthn/server": "14.2.1",
     "argon2": "0.45.3",
     "drizzle-orm": "0.45.4",
-    "hono": "4.13.26",
+    "hono": "5.0.6",
     "pg": "8.23.1",
     "pino": "catalog:",
     "ws": "catalog:",
